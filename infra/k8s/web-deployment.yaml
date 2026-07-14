@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qautoai-web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: qautoai-web
+  template:
+    metadata:
+      labels:
+        app: qautoai-web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/acme/qautoai-web:latest
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_API_URL
+              value: https://api.qautoai.com/api/v1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qautoai-web
+spec:
+  selector:
+    app: qautoai-web
+  ports:
+    - port: 80
+      targetPort: 3000

@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qautoai-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: qautoai-api
+  template:
+    metadata:
+      labels:
+        app: qautoai-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/acme/qautoai-api:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: qautoai-api-secrets
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qautoai-api
+spec:
+  selector:
+    app: qautoai-api
+  ports:
+    - port: 80
+      targetPort: 8000
