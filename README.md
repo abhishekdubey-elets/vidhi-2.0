@@ -65,6 +65,8 @@ Implemented API groups:
 - `GET|POST /projects/{project_id}/executions`
 - `GET|POST /projects/{project_id}/bug-reports`
 - `GET /projects/{project_id}/ai-analysis`
+- `GET|POST /projects/{project_id}/website-scans`
+- `POST /projects/{project_id}/scanner/website`
 - `GET|POST /projects/{project_id}/workflow-pipelines`
 - `GET|POST /projects/{project_id}/release-reports`
 - `GET|POST /integrations`
@@ -72,7 +74,6 @@ Implemented API groups:
 Intentionally unimplemented endpoints return `501` with TODO detail:
 
 - `POST /projects/{project_id}/ai/generate-tests`
-- `POST /projects/{project_id}/scanner/website`
 
 ## Frontend
 

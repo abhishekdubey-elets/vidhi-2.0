@@ -157,6 +157,24 @@ class AIAnalysis(Base, TimestampMixin):
     output: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
 
+class WebsiteScan(Base, TimestampMixin):
+    __tablename__ = "website_scans"
+
+    id = uuid_pk()
+    project_id = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="completed")
+    pages_crawled: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    forms_detected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    buttons_detected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    dropdowns_detected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    workflows_detected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    user_flow_graph: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    application_map: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    coverage_map: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    errors: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+
+
 class Integration(Base, TimestampMixin):
     __tablename__ = "integrations"
 

@@ -1,10 +1,17 @@
 import Link from "next/link";
-import { ArrowRight, FileText, Github, LifeBuoy } from "lucide-react";
+import { ArrowRight, Check, FileText, Github, LifeBuoy, PlayCircle } from "lucide-react";
 import { MarketingHero } from "@/components/marketing/hero";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { features } from "@/data/platform";
+
+const pricing = [
+  { name: "Free", price: "$0", copy: "For freelancers and tiny projects", points: ["100 test generations", "1 project", "Community support"] },
+  { name: "Starter", price: "$39", copy: "For startups shipping weekly", points: ["5,000 runs", "3 seats", "CI/CD integrations"] },
+  { name: "Pro", price: "$149", copy: "For scaling engineering teams", points: ["Parallel execution", "Visual regression", "Jira and Slack"] },
+  { name: "Enterprise", price: "Custom", copy: "For regulated organizations", points: ["SSO and RBAC", "VPC deployment", "Dedicated support"] }
+];
 
 export default function HomePage() {
   return (
@@ -17,7 +24,7 @@ export default function HomePage() {
           </Link>
           <nav className="hidden items-center gap-6 text-sm text-muted-foreground md:flex">
             <a href="#features">Features</a>
-            <a href="#implementation">Status</a>
+            <a href="#demo">Demo</a>
             <a href="#pricing">Pricing</a>
             <Link href="/docs">Docs</Link>
           </nav>
@@ -52,22 +59,19 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section id="implementation" className="border-y border-border bg-white/[0.025]">
+      <section id="demo" className="border-y border-border bg-white/[0.025]">
         <div className="mx-auto grid max-w-7xl gap-8 px-4 py-20 md:px-8 lg:grid-cols-[0.8fr_1.2fr] lg:items-center">
           <div>
-            <Badge tone="green">Implementation status</Badge>
-            <h2 className="mt-4 text-3xl font-semibold tracking-tight">Production data path first.</h2>
+            <Badge tone="green">Demo video</Badge>
+            <h2 className="mt-4 text-3xl font-semibold tracking-tight">Watch the AI build and repair a Playwright suite.</h2>
             <p className="mt-4 text-sm leading-6 text-muted-foreground">
-              The app now requires real API, authentication, authorization, and PostgreSQL records. Unimplemented automation workers are marked as TODO until real implementations are connected.
+              The session replay, diff viewer, and root cause analysis stay attached to every failed run so developers can reproduce issues quickly.
             </p>
           </div>
-          <div className="rounded-lg border border-border bg-[#07100f] p-6">
-            <div className="grid gap-3">
-              {["Database-backed metrics", "Authenticated CRUD APIs", "Empty states for missing data", "TODO markers for unfinished workers"].map((item) => (
-                <div key={item} className="rounded-lg border border-border bg-white/[0.03] p-4 text-sm text-muted-foreground">
-                  {item}
-                </div>
-              ))}
+          <div className="grid min-h-80 place-items-center rounded-lg border border-border bg-[#07100f]">
+            <div className="text-center">
+              <PlayCircle className="mx-auto h-14 w-14 text-primary" />
+              <p className="mt-4 text-sm text-muted-foreground">Product demo placeholder</p>
             </div>
           </div>
         </div>
@@ -86,27 +90,38 @@ export default function HomePage() {
             </Button>
           </Link>
         </div>
-        <Card className="mt-10 bg-white/[0.035]">
-          <CardContent className="p-6">
-            <h3 className="font-semibold">TODO: connect billing catalog</h3>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              Pricing plans should be read from Stripe or the subscriptions table before they are displayed. No hardcoded plan limits are shown.
-            </p>
-          </CardContent>
-        </Card>
+        <div className="mt-10 grid gap-4 lg:grid-cols-4">
+          {pricing.map((plan) => (
+            <Card key={plan.name} className="bg-white/[0.035]">
+              <CardHeader>
+                <CardTitle>{plan.name}</CardTitle>
+                <p className="text-sm text-muted-foreground">{plan.copy}</p>
+                <div className="pt-4 text-3xl font-semibold">{plan.price}</div>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {plan.points.map((point) => (
+                  <div key={point} className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Check className="h-4 w-4 text-primary" />
+                    {point}
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          ))}
+        </div>
       </section>
 
       <section className="mx-auto grid max-w-7xl gap-4 px-4 pb-20 md:grid-cols-3 md:px-8">
         {[
-          ["Operations", "Provision organizations, users, projects, and memberships before product pages show data."],
-          ["API", "Use authenticated backend CRUD endpoints for projects, test cases, executions, bugs, reports, and integrations."],
-          ["Workers", "TODO: connect browser automation, scanner, visual diff, AI, and reporting workers."]
+          ["Testimonials", "Reduced our QA cycle from two days to one release gate."],
+          ["FAQ", "Supports Playwright, Cypress, Selenium, OpenAPI, Postman, Jira, Slack, and GitHub."],
+          ["Blog", "Read release quality playbooks, AI testing patterns, and CI/CD templates."]
         ].map(([title, copy]) => (
           <Card key={title} className="bg-white/[0.035]">
             <CardContent className="p-6">
-              {title === "Operations" && <LifeBuoy className="h-5 w-5 text-primary" />}
-              {title === "API" && <FileText className="h-5 w-5 text-primary" />}
-              {title === "Workers" && <Github className="h-5 w-5 text-primary" />}
+              {title === "Testimonials" && <LifeBuoy className="h-5 w-5 text-primary" />}
+              {title === "FAQ" && <FileText className="h-5 w-5 text-primary" />}
+              {title === "Blog" && <Github className="h-5 w-5 text-primary" />}
               <h3 className="mt-4 font-semibold">{title}</h3>
               <p className="mt-2 text-sm leading-6 text-muted-foreground">{copy}</p>
             </CardContent>

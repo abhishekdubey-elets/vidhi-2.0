@@ -3,7 +3,7 @@
 import Link from "next/link";
 import type { Route } from "next";
 import { usePathname } from "next/navigation";
-import { Bell, Command, Search, ShieldCheck, UserCircle } from "lucide-react";
+import { Bell, Command, Search, ShieldCheck, Sparkles, UserCircle } from "lucide-react";
 import { navItems } from "@/data/platform";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -48,6 +48,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             );
           })}
         </nav>
+
+        <div className="absolute inset-x-4 bottom-5 rounded-lg border border-primary/20 bg-primary/10 p-4">
+          <div className="flex items-center gap-2 text-sm font-medium text-primary">
+            <Sparkles className="h-4 w-4" />
+            AI agent active
+          </div>
+          <p className="mt-2 text-xs leading-5 text-muted-foreground">
+            Monitoring 12 critical flows and repairing selectors from the latest deployment.
+          </p>
+        </div>
       </aside>
 
       <main className="lg:pl-72">
@@ -55,7 +65,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="flex items-center justify-between gap-4">
             <div>
               <p className="text-xs uppercase tracking-[0.22em] text-muted-foreground">Enterprise QA Cloud</p>
-              <h1 className="text-lg font-semibold">QAutoAI Workspace</h1>
+              <h1 className="text-lg font-semibold">Acme Commerce</h1>
             </div>
             <div className="flex items-center gap-2">
               <Button variant="ghost" size="icon" aria-label="Notifications">

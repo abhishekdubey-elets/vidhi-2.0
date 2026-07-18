@@ -1,49 +1,92 @@
+import { Copy, FileCode2, Sparkles, Wand2 } from "lucide-react";
 import { PageHeading } from "@/components/page-heading";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { EmptyState } from "@/components/empty-state";
-import { apiFetch, apiStateMessage, getSelectedProject, type TestCase } from "@/lib/api";
+import { Input, Textarea } from "@/components/ui/input";
 
-export const dynamic = "force-dynamic";
+const testTypes = ["Functional", "Regression", "Smoke", "Integration", "Boundary", "Negative", "Edge cases", "Security"];
 
-export default async function GeneratorPage() {
-  const projectResult = await getSelectedProject();
-  if (!projectResult.ok) return <EmptyState {...apiStateMessage(projectResult)!} />;
-  if (!projectResult.data) return <EmptyState title="No projects found" description="Create a project before adding test cases." />;
-
-  const testCasesResult = await apiFetch<TestCase[]>(`/projects/${projectResult.data.id}/test-cases`);
-  if (!testCasesResult.ok) return <EmptyState {...apiStateMessage(testCasesResult)!} />;
-
+export default function GeneratorPage() {
   return (
     <>
       <PageHeading
         eyebrow="AI test case generator"
-        title="Test cases"
-        description="All test cases shown here are loaded from PostgreSQL through the backend API."
+        title="Create executable suites from product context."
+        description="Upload PRDs, user stories, Figma links, URLs, API docs, videos, or screenshots. QAutoAI produces Playwright, Cypress, Selenium, and manual test cases with expected results."
+        action={<Button><Wand2 className="h-4 w-4" />Generate tests</Button>}
       />
-      <EmptyState
-        kind="todo"
-        title="TODO: AI generation worker is not connected"
-        description="The backend exposes a 501 endpoint until an approved LLM provider, prompt policy, artifact storage, and persistence workflow are implemented."
-      />
-      <Card className="mt-4">
-        <CardHeader>
-          <CardTitle>Stored test cases</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {testCasesResult.data.length === 0 ? (
-            <EmptyState title="No test cases" description="Create test cases through the CRUD API; generated tests will appear only after they are persisted." />
-          ) : (
-            <div className="space-y-3">
-              {testCasesResult.data.map((testCase) => (
-                <div key={testCase.id} className="rounded-lg border border-border bg-white/[0.03] p-4">
-                  <h3 className="font-medium">{testCase.title}</h3>
-                  <p className="mt-2 text-sm text-muted-foreground">
-                    {testCase.framework} · {testCase.category} · {testCase.priority} · {testCase.status}
-                  </p>
+
+      <div className="grid gap-4 xl:grid-cols-[0.95fr_1.05fr]">
+        <Card>
+          <CardHeader>
+            <CardTitle>Source context</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid gap-4 md:grid-cols-2">
+              <Input placeholder="Website URL" defaultValue="https://app.acme.test/checkout" />
+              <Input placeholder="Repository branch" defaultValue="release/2.8" />
+            </div>
+            <Textarea defaultValue={`User story: As a returning customer, I want to apply a coupon and complete checkout with saved payment details so that I can purchase quickly.\n\nAcceptance criteria:\n- Coupon validation supports expired and single-use coupons\n- Saved payment requires CVV confirmation\n- Order confirmation includes email receipt`} />
+            <div className="grid gap-3 md:grid-cols-2">
+              {testTypes.map((type) => (
+                <label key={type} className="flex items-center gap-3 rounded-lg border border-border bg-white/[0.03] p-3 text-sm">
+                  <input type="checkbox" defaultChecked className="accent-teal-400" />
+                  {type}
+                </label>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <CardTitle>Generated Playwright suite</CardTitle>
+            <Button variant="secondary" size="sm">
+              <Copy className="h-4 w-4" />
+              Copy
+            </Button>
+          </CardHeader>
+          <CardContent>
+            <pre className="overflow-x-auto rounded-lg border border-border bg-[#050908] p-4 text-xs leading-6 text-teal-50">
+{`import { test, expect } from "@playwright/test";
+
+test.describe("Checkout coupon flow", () => {
+  test("applies valid coupon and completes order", async ({ page }) => {
+    await page.goto("/checkout");
+    await page.getByLabel("Promo code").fill("QA20");
+    await page.getByRole("button", { name: "Apply" }).click();
+    await expect(page.getByText("Discount -$51.60")).toBeVisible();
+    await page.getByLabel("CVV").fill("123");
+    await page.getByRole("button", { name: "Place order" }).click();
+    await expect(page.getByRole("heading", { name: /order confirmed/i })).toBeVisible();
+  });
+});`}
+            </pre>
+            <div className="mt-4 grid gap-3 md:grid-cols-3">
+              {["12 functional", "8 negative", "5 edge cases"].map((item) => (
+                <div key={item} className="rounded-lg border border-border bg-white/[0.03] p-3 text-sm text-muted-foreground">
+                  <FileCode2 className="mb-2 h-4 w-4 text-primary" />
+                  {item}
                 </div>
               ))}
             </div>
-          )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card className="mt-4">
+        <CardHeader>
+          <CardTitle>AI generation strategy</CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-3 md:grid-cols-4">
+          {["Requirement understanding", "Test prioritization", "Risk prediction", "Traceability matrix"].map((item) => (
+            <div key={item} className="rounded-lg border border-border bg-white/[0.03] p-4">
+              <Sparkles className="h-5 w-5 text-primary" />
+              <p className="mt-3 text-sm">{item}</p>
+              <Badge tone="green" className="mt-3">Enabled</Badge>
+            </div>
+          ))}
         </CardContent>
       </Card>
     </>

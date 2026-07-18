@@ -123,6 +123,30 @@ class AIAnalysisRead(ORMModel):
     updated_at: datetime
 
 
+class WebsiteScanCreate(BaseModel):
+    url: str = Field(min_length=1)
+    max_pages: int = Field(default=50, ge=1, le=250)
+    max_depth: int = Field(default=4, ge=0, le=10)
+
+
+class WebsiteScanRead(ORMModel):
+    id: UUID
+    project_id: UUID
+    url: str
+    status: str
+    pages_crawled: int
+    forms_detected: int
+    buttons_detected: int
+    dropdowns_detected: int
+    workflows_detected: int
+    user_flow_graph: dict
+    application_map: dict
+    coverage_map: dict
+    errors: list
+    created_at: datetime
+    updated_at: datetime
+
+
 class WorkflowPipelineCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     definition: dict = Field(default_factory=dict)

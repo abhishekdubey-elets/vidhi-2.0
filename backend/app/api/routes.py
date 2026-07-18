@@ -15,6 +15,7 @@ from app.db.models import (
     ReleaseReport,
     TestCase,
     User,
+    WebsiteScan,
     WorkflowPipeline,
 )
 from app.db.session import get_session
@@ -34,9 +35,12 @@ from app.models.schemas import (
     TestCaseCreate,
     TestCaseRead,
     UserRead,
+    WebsiteScanCreate,
+    WebsiteScanRead,
     WorkflowPipelineCreate,
     WorkflowPipelineRead,
 )
+from app.services.scanner import WebsiteScanner
 
 router = APIRouter()
 
@@ -265,10 +269,47 @@ async def generate_tests(project_id: UUID, principal: Principal = Depends(get_cu
     raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="TODO: connect approved LLM provider and persist generated test cases")
 
 
-@router.post("/projects/{project_id}/scanner/website", status_code=status.HTTP_501_NOT_IMPLEMENTED)
-async def scan_website(project_id: UUID, principal: Principal = Depends(get_current_principal), session: AsyncSession = Depends(get_session)):
+@router.post("/projects/{project_id}/scanner/website", response_model=WebsiteScanRead, status_code=status.HTTP_201_CREATED)
+async def scan_website(
+    project_id: UUID,
+    payload: WebsiteScanCreate,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> WebsiteScanRead:
+    return await create_website_scan(project_id, payload, principal, session)
+
+
+@router.get("/projects/{project_id}/website-scans", response_model=list[WebsiteScanRead])
+async def list_website_scans(
+    project_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[WebsiteScanRead]:
     await ensure_project(session, project_id, principal.organization_id)
-    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="TODO: implement authenticated crawler worker and persist scan results")
+    result = await session.execute(
+        select(WebsiteScan).where(WebsiteScan.project_id == project_id).order_by(WebsiteScan.created_at.desc())
+    )
+    return [WebsiteScanRead.model_validate(row) for row in result.scalars().all()]
+
+
+@router.post("/projects/{project_id}/website-scans", response_model=WebsiteScanRead, status_code=status.HTTP_201_CREATED)
+async def create_website_scan(
+    project_id: UUID,
+    payload: WebsiteScanCreate,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> WebsiteScanRead:
+    await ensure_project(session, project_id, principal.organization_id)
+    try:
+        result = await WebsiteScanner().scan(str(payload.url), max_pages=payload.max_pages, max_depth=payload.max_depth)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    scan = WebsiteScan(project_id=project_id, url=str(payload.url), **result)
+    session.add(scan)
+    await session.commit()
+    await session.refresh(scan)
+    return WebsiteScanRead.model_validate(scan)
 
 
 @router.get("/projects/{project_id}/workflow-pipelines", response_model=list[WorkflowPipelineRead])
