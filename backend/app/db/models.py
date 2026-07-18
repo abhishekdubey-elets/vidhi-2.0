@@ -27,6 +27,7 @@ class User(Base, TimestampMixin):
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True, nullable=False)
     name: Mapped[str | None] = mapped_column(String(255))
     avatar_url: Mapped[str | None] = mapped_column(Text)
+    password_hash: Mapped[str | None] = mapped_column(Text)
     disabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     memberships: Mapped[list["OrganizationMember"]] = relationship(back_populates="user", cascade="all, delete-orphan")
@@ -80,6 +81,26 @@ class Repository(Base, TimestampMixin):
     provider: Mapped[str] = mapped_column(String(80), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     default_branch: Mapped[str] = mapped_column(String(255), default="main", nullable=False)
+
+
+class ProjectInputSource(Base, TimestampMixin):
+    __tablename__ = "project_input_sources"
+    __table_args__ = (
+        CheckConstraint(
+            "source_type IN ('github','gitlab','website_url','openapi','prd','user_story','figma','test_import','manual_cases','screen_recording','natural_language')",
+            name="ck_input_source_type",
+        ),
+        CheckConstraint("status IN ('pending','processing','completed','failed')", name="ck_input_source_status"),
+    )
+
+    id = uuid_pk()
+    project_id = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    uri: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(40), default="pending", nullable=False)
+    metadata_json: Mapped[dict] = mapped_column("metadata", JSONB, default=dict, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text)
 
 
 class TestCase(Base, TimestampMixin):

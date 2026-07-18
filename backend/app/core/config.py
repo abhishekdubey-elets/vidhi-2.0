@@ -11,12 +11,13 @@ class Settings(BaseSettings):
     redis_url: str = "redis://redis:6379/0"
     s3_bucket: str = "qautoai-artifacts"
     openai_api_key: str | None = None
-    allowed_origins: list[str] = ["http://localhost:3000"]
+    allowed_origins: list[str] = ["http://localhost:3000", "http://localhost:3001", "http://localhost:3002"]
     jwt_secret: str = "change-me-in-production"
     jwt_algorithm: str = "HS256"
     jwt_audience: str | None = "qautoai"
+    jwt_expire_minutes: int = 60 * 24
 
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="QAUTOAI_")
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="QAUTOAI_", extra="ignore")
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":

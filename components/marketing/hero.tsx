@@ -2,7 +2,6 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { motion } from "framer-motion";
 import { ArrowRight, PlayCircle, ShieldCheck, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -12,7 +11,7 @@ export function MarketingHero() {
     <section className="relative overflow-hidden border-b border-border">
       <div className="grid-surface absolute inset-0 opacity-35" />
       <div className="relative mx-auto grid min-h-[92vh] max-w-7xl gap-10 px-4 py-6 md:px-8 lg:grid-cols-[0.9fr_1.1fr] lg:items-center">
-        <motion.div initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.7 }}>
+        <div>
           <Badge tone="green" className="mb-5">
             <Sparkles className="mr-2 h-3.5 w-3.5" />
             AI QA engineer for every release
@@ -24,10 +23,15 @@ export function MarketingHero() {
             Generate, execute, analyze, repair, and report software tests with autonomous AI agents built for product, QA, and engineering teams.
           </p>
           <div className="mt-7 flex flex-wrap gap-3">
-            <Link href="/dashboard">
+            <Link href="/signup">
               <Button size="lg">
-                Open dashboard
+                Start free
                 <ArrowRight className="h-4 w-4" />
+              </Button>
+            </Link>
+            <Link href="/login">
+              <Button size="lg" variant="secondary">
+                Log in
               </Button>
             </Link>
             <Link href="#demo">
@@ -49,14 +53,9 @@ export function MarketingHero() {
               </div>
             ))}
           </div>
-        </motion.div>
+        </div>
 
-        <motion.div
-          initial={{ opacity: 0, scale: 0.97 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.8, delay: 0.1 }}
-          className="relative"
-        >
+        <div className="relative">
           <div className="absolute -left-4 top-6 z-10 hidden rounded-lg border border-primary/30 bg-[#07100f]/88 p-3 text-sm shadow-soft backdrop-blur md:block">
             <div className="flex items-center gap-2 text-primary">
               <ShieldCheck className="h-4 w-4" />
@@ -72,7 +71,7 @@ export function MarketingHero() {
             priority
             className="rounded-lg border border-white/10 shadow-soft"
           />
-        </motion.div>
+        </div>
       </div>
     </section>
   );

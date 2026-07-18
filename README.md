@@ -29,6 +29,8 @@ The frontend server uses `QAUTOAI_API_TOKEN`, `QAUTOAI_ORGANIZATION_ID`, and opt
 
 `QAUTOAI_JWT_SECRET` must be set to a strong value. In `QAUTOAI_ENVIRONMENT=production`, the backend rejects the default secret.
 
+Users can also authenticate from `/login` and `/signup`. Signup creates a real user, organization, and admin membership in PostgreSQL; login exchanges stored credentials for a JWT session.
+
 ## Database
 
 The schema is managed by Alembic:
@@ -54,6 +56,8 @@ API base URL: `http://localhost:8000/api/v1`
 Implemented API groups:
 
 - `GET /health`
+- `POST /auth/signup`
+- `POST /auth/login`
 - `GET /me`
 - `GET /users`
 - `GET /projects`
@@ -62,6 +66,8 @@ Implemented API groups:
 - `DELETE /projects/{project_id}`
 - `GET /projects/{project_id}/dashboard`
 - `GET|POST /projects/{project_id}/test-cases`
+- `GET|POST /projects/{project_id}/input-sources`
+- `POST /projects/{project_id}/openapi/import`
 - `GET|POST /projects/{project_id}/executions`
 - `GET|POST /projects/{project_id}/bug-reports`
 - `GET /projects/{project_id}/ai-analysis`
@@ -86,6 +92,8 @@ Open `http://localhost:3000`.
 
 Product routes fetch data from the backend:
 
+- `/login`
+- `/signup`
 - `/dashboard`
 - `/generator`
 - `/scanner`

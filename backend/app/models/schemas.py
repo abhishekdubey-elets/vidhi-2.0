@@ -17,6 +17,36 @@ class UserRead(ORMModel):
     created_at: datetime
 
 
+class OrganizationRead(ORMModel):
+    id: UUID
+    name: str
+    slug: str
+    plan: str
+    created_at: datetime
+
+
+class SignupRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=256)
+    name: str | None = Field(default=None, max_length=255)
+    organization_name: str = Field(min_length=1, max_length=255)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=256)
+    organization_slug: str | None = Field(default=None, max_length=255)
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: datetime
+    user: UserRead
+    organization: OrganizationRead
+    role: str
+
+
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     base_url: str | None = None
@@ -53,6 +83,27 @@ class TestCaseRead(ORMModel):
     status: str
     code: str | None = None
     source_trace: dict
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectInputSourceCreate(BaseModel):
+    source_type: str = Field(max_length=80)
+    name: str = Field(min_length=1, max_length=255)
+    uri: str | None = None
+    status: str = Field(default="pending", max_length=40)
+    metadata: dict = Field(default_factory=dict)
+
+
+class ProjectInputSourceRead(ORMModel):
+    id: UUID
+    project_id: UUID
+    source_type: str
+    name: str
+    uri: str | None = None
+    status: str
+    metadata_json: dict = Field(serialization_alias="metadata")
+    error_message: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -145,6 +196,19 @@ class WebsiteScanRead(ORMModel):
     errors: list
     created_at: datetime
     updated_at: datetime
+
+
+class OpenAPIImportRequest(BaseModel):
+    url: str | None = None
+    content: str | None = None
+    source_name: str = Field(default="OpenAPI specification", max_length=255)
+    default_framework: str = Field(default="playwright", max_length=80)
+
+
+class OpenAPIImportResult(BaseModel):
+    input_source: ProjectInputSourceRead
+    created_test_cases: list[TestCaseRead]
+    operation_count: int
 
 
 class WorkflowPipelineCreate(BaseModel):

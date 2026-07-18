@@ -28,9 +28,14 @@ export default function HomePage() {
             <a href="#pricing">Pricing</a>
             <Link href="/docs">Docs</Link>
           </nav>
-          <Link href="/dashboard">
-            <Button size="sm">Launch app</Button>
-          </Link>
+          <div className="flex items-center gap-2">
+            <Link href="/login">
+              <Button size="sm" variant="ghost">Log in</Button>
+            </Link>
+            <Link href="/signup">
+              <Button size="sm">Sign up</Button>
+            </Link>
+          </div>
         </div>
       </header>
 

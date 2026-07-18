@@ -1,3 +1,4 @@
+import re
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -5,13 +6,16 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import Principal, get_current_principal, require_roles
+from app.auth.security import create_access_token, hash_password, verify_password
 from app.db.models import (
     AIAnalysis,
     BugReport,
     Execution,
     Integration,
+    Organization,
     OrganizationMember,
     Project,
+    ProjectInputSource,
     ReleaseReport,
     TestCase,
     User,
@@ -21,6 +25,7 @@ from app.db.models import (
 from app.db.session import get_session
 from app.models.schemas import (
     AIAnalysisRead,
+    AuthResponse,
     BugReportCreate,
     BugReportRead,
     DashboardMetrics,
@@ -28,10 +33,17 @@ from app.models.schemas import (
     ExecutionRead,
     IntegrationCreate,
     IntegrationRead,
+    LoginRequest,
+    OpenAPIImportRequest,
+    OpenAPIImportResult,
+    OrganizationRead,
     ProjectCreate,
+    ProjectInputSourceCreate,
+    ProjectInputSourceRead,
     ProjectRead,
     ReleaseReportCreate,
     ReleaseReportRead,
+    SignupRequest,
     TestCaseCreate,
     TestCaseRead,
     UserRead,
@@ -40,14 +52,42 @@ from app.models.schemas import (
     WorkflowPipelineCreate,
     WorkflowPipelineRead,
 )
+from app.services.openapi_importer import OpenAPIImportError, iter_operations, load_openapi_document, test_cases_for_operation
 from app.services.scanner import WebsiteScanner
 
 router = APIRouter()
+SLUG_SEPARATOR_PATTERN = re.compile(r"[^a-z0-9]+")
 
 
 @router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def validate_email(email: str) -> None:
+    if "@" not in email or email.startswith("@") or email.endswith("@"):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A valid email address is required")
+
+
+def slugify_organization_name(name: str) -> str:
+    slug = SLUG_SEPARATOR_PATTERN.sub("-", name.strip().lower()).strip("-")
+    return slug or "organization"
+
+
+async def unique_organization_slug(session: AsyncSession, name: str) -> str:
+    base_slug = slugify_organization_name(name)[:240]
+    slug = base_slug
+    suffix = 2
+    while True:
+        result = await session.execute(select(Organization.id).where(Organization.slug == slug))
+        if result.scalar_one_or_none() is None:
+            return slug
+        slug = f"{base_slug}-{suffix}"
+        suffix += 1
 
 
 async def ensure_project(session: AsyncSession, project_id: UUID, organization_id: UUID) -> Project:
@@ -56,6 +96,77 @@ async def ensure_project(session: AsyncSession, project_id: UUID, organization_i
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return project
+
+
+@router.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+async def signup(payload: SignupRequest, session: AsyncSession = Depends(get_session)) -> AuthResponse:
+    email = normalize_email(payload.email)
+    validate_email(email)
+    organization_name = payload.organization_name.strip()
+    display_name = payload.name.strip() if payload.name else None
+
+    existing_user = await session.execute(select(User.id).where(User.email == email))
+    if existing_user.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account already exists for this email")
+
+    organization = Organization(
+        name=organization_name,
+        slug=await unique_organization_slug(session, organization_name),
+        plan="free",
+    )
+    user = User(email=email, name=display_name, password_hash=hash_password(payload.password), disabled=False)
+    session.add_all([organization, user])
+    await session.flush()
+
+    membership = OrganizationMember(organization_id=organization.id, user_id=user.id, role="admin")
+    session.add(membership)
+    await session.commit()
+    await session.refresh(user)
+    await session.refresh(organization)
+
+    access_token, expires_at = create_access_token(user.id, organization.id, membership.role)
+    return AuthResponse(
+        access_token=access_token,
+        expires_at=expires_at,
+        user=UserRead.model_validate(user),
+        organization=OrganizationRead.model_validate(organization),
+        role=membership.role,
+    )
+
+
+@router.post("/auth/login", response_model=AuthResponse)
+async def login(payload: LoginRequest, session: AsyncSession = Depends(get_session)) -> AuthResponse:
+    email = normalize_email(payload.email)
+    validate_email(email)
+
+    user_result = await session.execute(select(User).where(User.email == email))
+    user = user_result.scalar_one_or_none()
+    if user is None or user.disabled or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+
+    membership_query = (
+        select(OrganizationMember, Organization)
+        .join(Organization, Organization.id == OrganizationMember.organization_id)
+        .where(OrganizationMember.user_id == user.id)
+        .order_by(OrganizationMember.created_at.asc())
+    )
+    if payload.organization_slug:
+        membership_query = membership_query.where(Organization.slug == payload.organization_slug.strip().lower())
+
+    membership_result = await session.execute(membership_query)
+    row = membership_result.first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No organization membership found for this account")
+
+    membership, organization = row
+    access_token, expires_at = create_access_token(user.id, organization.id, membership.role)
+    return AuthResponse(
+        access_token=access_token,
+        expires_at=expires_at,
+        user=UserRead.model_validate(user),
+        organization=OrganizationRead.model_validate(organization),
+        role=membership.role,
+    )
 
 
 @router.get("/me", response_model=UserRead)
@@ -198,6 +309,92 @@ async def create_test_case(
     await session.commit()
     await session.refresh(test_case)
     return TestCaseRead.model_validate(test_case)
+
+
+@router.get("/projects/{project_id}/input-sources", response_model=list[ProjectInputSourceRead])
+async def list_input_sources(
+    project_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[ProjectInputSourceRead]:
+    await ensure_project(session, project_id, principal.organization_id)
+    result = await session.execute(
+        select(ProjectInputSource).where(ProjectInputSource.project_id == project_id).order_by(ProjectInputSource.created_at.desc())
+    )
+    return [ProjectInputSourceRead.model_validate(row) for row in result.scalars().all()]
+
+
+@router.post("/projects/{project_id}/input-sources", response_model=ProjectInputSourceRead, status_code=status.HTTP_201_CREATED)
+async def create_input_source(
+    project_id: UUID,
+    payload: ProjectInputSourceCreate,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> ProjectInputSourceRead:
+    await ensure_project(session, project_id, principal.organization_id)
+    source = ProjectInputSource(
+        project_id=project_id,
+        source_type=payload.source_type,
+        name=payload.name,
+        uri=payload.uri,
+        status=payload.status,
+        metadata_json=payload.metadata,
+    )
+    session.add(source)
+    await session.commit()
+    await session.refresh(source)
+    return ProjectInputSourceRead.model_validate(source)
+
+
+@router.post("/projects/{project_id}/openapi/import", response_model=OpenAPIImportResult, status_code=status.HTTP_201_CREATED)
+async def import_openapi(
+    project_id: UUID,
+    payload: OpenAPIImportRequest,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> OpenAPIImportResult:
+    await ensure_project(session, project_id, principal.organization_id)
+    source = ProjectInputSource(
+        project_id=project_id,
+        source_type="openapi",
+        name=payload.source_name,
+        uri=payload.url,
+        status="processing",
+        metadata_json={},
+    )
+    session.add(source)
+    await session.flush()
+
+    try:
+        document = await load_openapi_document(url=payload.url, content=payload.content)
+        operations = iter_operations(document)
+        created: list[TestCase] = []
+        for operation in operations:
+            for case in test_cases_for_operation(operation, payload.default_framework):
+                test_case = TestCase(project_id=project_id, **case)
+                session.add(test_case)
+                created.append(test_case)
+        source.status = "completed"
+        source.metadata_json = {
+            "title": document.get("info", {}).get("title"),
+            "version": document.get("info", {}).get("version"),
+            "operation_count": len(operations),
+            "test_case_count": len(created),
+        }
+        await session.commit()
+        await session.refresh(source)
+        for test_case in created:
+            await session.refresh(test_case)
+        return OpenAPIImportResult(
+            input_source=ProjectInputSourceRead.model_validate(source),
+            created_test_cases=[TestCaseRead.model_validate(test_case) for test_case in created],
+            operation_count=len(operations),
+        )
+    except (OpenAPIImportError, ValueError) as exc:
+        source.status = "failed"
+        source.error_message = str(exc)
+        await session.commit()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.get("/projects/{project_id}/executions", response_model=list[ExecutionRead])
