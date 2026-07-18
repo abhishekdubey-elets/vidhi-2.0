@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,8 +12,17 @@ class Settings(BaseSettings):
     s3_bucket: str = "qautoai-artifacts"
     openai_api_key: str | None = None
     allowed_origins: list[str] = ["http://localhost:3000"]
+    jwt_secret: str = "change-me-in-production"
+    jwt_algorithm: str = "HS256"
+    jwt_audience: str | None = "qautoai"
 
     model_config = SettingsConfigDict(env_file=".env", env_prefix="QAUTOAI_")
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> "Settings":
+        if self.environment == "production" and self.jwt_secret == "change-me-in-production":
+            raise ValueError("QAUTOAI_JWT_SECRET must be set in production")
+        return self
 
 
 @lru_cache

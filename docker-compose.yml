@@ -7,6 +7,9 @@ services:
       - "3000:3000"
     environment:
       NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+      QAUTOAI_API_TOKEN: ${QAUTOAI_API_TOKEN:?Set QAUTOAI_API_TOKEN for authenticated API reads}
+      QAUTOAI_ORGANIZATION_ID: ${QAUTOAI_ORGANIZATION_ID:?Set QAUTOAI_ORGANIZATION_ID}
+      QAUTOAI_PROJECT_ID: ${QAUTOAI_PROJECT_ID:-}
     depends_on:
       - api
 
@@ -19,9 +22,13 @@ services:
     environment:
       QAUTOAI_DATABASE_URL: postgresql+asyncpg://qautoai:qautoai@postgres:5432/qautoai
       QAUTOAI_REDIS_URL: redis://redis:6379/0
+      QAUTOAI_JWT_SECRET: ${QAUTOAI_JWT_SECRET:?Set QAUTOAI_JWT_SECRET}
+      QAUTOAI_JWT_AUDIENCE: ${QAUTOAI_JWT_AUDIENCE:-qautoai}
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
   postgres:
     image: postgres:16-alpine
@@ -33,7 +40,11 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./docs/database-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qautoai -d qautoai"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:7-alpine

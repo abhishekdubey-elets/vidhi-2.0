@@ -14,15 +14,18 @@ import {
   XAxis,
   YAxis
 } from "recharts";
-import { coverageData, trendData } from "@/data/platform";
 
 const colors = ["#2dd4bf", "#22c55e", "#38bdf8", "#f59e0b", "#ef4444", "#a3e635"];
 
-export function ExecutionTrend() {
+export type TrendDatum = { name: string; passed: number; failed: number; flaky?: number };
+export type CoverageDatum = { name: string; value: number };
+export type DistributionDatum = { name: string; value: number };
+
+export function ExecutionTrend({ data }: { data: TrendDatum[] }) {
   return (
     <div className="h-72">
       <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={trendData}>
+        <AreaChart data={data}>
           <defs>
             <linearGradient id="passed" x1="0" y1="0" x2="0" y2="1">
               <stop offset="5%" stopColor="#2dd4bf" stopOpacity={0.5} />
@@ -42,17 +45,17 @@ export function ExecutionTrend() {
   );
 }
 
-export function CoverageBars() {
+export function CoverageBars({ data }: { data: CoverageDatum[] }) {
   return (
     <div className="h-72">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={coverageData}>
+        <BarChart data={data}>
           <CartesianGrid stroke="rgba(255,255,255,0.08)" vertical={false} />
           <XAxis dataKey="name" tick={{ fill: "#8aa09d", fontSize: 12 }} tickLine={false} axisLine={false} />
           <YAxis tick={{ fill: "#8aa09d", fontSize: 12 }} tickLine={false} axisLine={false} />
           <Tooltip contentStyle={{ background: "#07100f", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8 }} />
           <Bar dataKey="value" radius={[6, 6, 0, 0]}>
-            {coverageData.map((_, index) => (
+            {data.map((_, index) => (
               <Cell key={index} fill={colors[index % colors.length]} />
             ))}
           </Bar>
@@ -62,14 +65,7 @@ export function CoverageBars() {
   );
 }
 
-export function BrowserDistribution() {
-  const data = [
-    { name: "Chrome", value: 48 },
-    { name: "Firefox", value: 22 },
-    { name: "Safari", value: 18 },
-    { name: "Edge", value: 12 }
-  ];
-
+export function BrowserDistribution({ data }: { data: DistributionDatum[] }) {
   return (
     <div className="h-72">
       <ResponsiveContainer width="100%" height="100%">

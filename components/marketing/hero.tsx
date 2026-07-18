@@ -1,9 +1,8 @@
 "use client";
 
-import Image from "next/image";
 import Link from "next/link";
 import { motion } from "framer-motion";
-import { ArrowRight, PlayCircle, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowRight, Database, PlayCircle, ShieldCheck, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
@@ -30,24 +29,12 @@ export function MarketingHero() {
                 <ArrowRight className="h-4 w-4" />
               </Button>
             </Link>
-            <Link href="#demo">
+            <Link href="#implementation">
               <Button size="lg" variant="secondary">
                 <PlayCircle className="h-4 w-4" />
-                Watch demo
+                Implementation status
               </Button>
             </Link>
-          </div>
-          <div className="mt-8 grid max-w-2xl grid-cols-3 gap-3">
-            {[
-              ["80%+", "manual QA reduction"],
-              ["24/7", "agentic exploration"],
-              ["12 min", "release risk report"]
-            ].map(([value, label]) => (
-              <div key={label} className="rounded-lg border border-border bg-white/[0.04] p-4">
-                <div className="text-xl font-semibold">{value}</div>
-                <div className="mt-1 text-xs leading-5 text-muted-foreground">{label}</div>
-              </div>
-            ))}
           </div>
         </motion.div>
 
@@ -57,21 +44,22 @@ export function MarketingHero() {
           transition={{ duration: 0.8, delay: 0.1 }}
           className="relative"
         >
-          <div className="absolute -left-4 top-6 z-10 hidden rounded-lg border border-primary/30 bg-[#07100f]/88 p-3 text-sm shadow-soft backdrop-blur md:block">
-            <div className="flex items-center gap-2 text-primary">
-              <ShieldCheck className="h-4 w-4" />
-              Regression suite passed
+          <div className="rounded-lg border border-white/10 bg-[#07100f] p-6 shadow-soft">
+            <div className="grid gap-4 md:grid-cols-2">
+              {[
+                ["PostgreSQL", "Persistent source of truth", Database],
+                ["Authenticated API", "JWT and organization RBAC", ShieldCheck],
+                ["Workers", "TODO: connect execution agents", Sparkles],
+                ["Reports", "TODO: persist generated summaries", PlayCircle]
+              ].map(([title, copy, Icon]) => (
+                <div key={title as string} className="rounded-lg border border-border bg-white/[0.03] p-5">
+                  <Icon className="h-5 w-5 text-primary" />
+                  <h3 className="mt-4 font-semibold">{title as string}</h3>
+                  <p className="mt-2 text-sm leading-6 text-muted-foreground">{copy as string}</p>
+                </div>
+              ))}
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">312 tests in 6m 18s</p>
           </div>
-          <Image
-            src="/images/qautoai-hero.png"
-            alt="QAutoAI product dashboard with test execution, bug reports, and visual regression"
-            width={1680}
-            height={945}
-            priority
-            className="rounded-lg border border-white/10 shadow-soft"
-          />
         </motion.div>
       </div>
     </section>

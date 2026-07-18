@@ -1,16 +1,78 @@
 # QAutoAI
 
-QAutoAI is an AI-powered QA automation SaaS platform for generating, executing, analyzing, repairing, and reporting software tests across web, API, visual, accessibility, security, and performance workflows.
+QAutoAI is an AI-powered QA automation SaaS foundation for generating, executing, analyzing, repairing, and reporting QA workflows. The current implementation is intentionally production-data-first: product pages read through the backend API, API routes query PostgreSQL, and unimplemented automation workers are marked with TODO states instead of fabricated output.
 
-## What is included
+## Production Data Rules
 
-- Next.js 15, React 19, TypeScript, Tailwind CSS, Framer Motion, React Flow, Recharts UI
-- FastAPI backend with typed contracts for AI generation, website scanning, execution, bug reporting, and release reports
-- PostgreSQL schema for users, organizations, projects, repositories, test cases, executions, screenshots, videos, bug reports, AI analysis, notifications, billing, integrations, API keys, and logs
-- Docker Compose with web, API, PostgreSQL, Redis, and RabbitMQ
-- Kubernetes deployment examples
-- GitHub Actions CI for frontend build/typecheck and backend tests
-- Generated local hero asset at `public/images/qautoai-hero.png`
+- No mock analytics, demo users, placeholder executions, hardcoded bug reports, or static test results are rendered.
+- Application data must come from PostgreSQL through authenticated backend APIs.
+- Empty databases produce empty states.
+- AI generation, website scanning, visual diffing, browser execution workers, and billing-plan rendering remain TODO until real providers/workers are connected and persisted.
+- Seed data is not executed automatically. No seed script is included.
+
+## Stack
+
+- Frontend: Next.js 15, React 19, TypeScript, Tailwind CSS, Framer Motion, React Flow
+- Backend: FastAPI, SQLAlchemy async ORM, Alembic migrations, JWT auth, RBAC dependencies
+- Data: PostgreSQL, Redis, RabbitMQ
+- Infrastructure: Docker Compose, Kubernetes manifests, GitHub Actions
+
+## Environment
+
+Copy `.env.example` to `.env` and fill real values:
+
+```bash
+cp .env.example .env
+```
+
+The frontend server uses `QAUTOAI_API_TOKEN`, `QAUTOAI_ORGANIZATION_ID`, and optionally `QAUTOAI_PROJECT_ID` to read authenticated API data. These are server-side variables and must not use the `NEXT_PUBLIC_` prefix.
+
+`QAUTOAI_JWT_SECRET` must be set to a strong value. In `QAUTOAI_ENVIRONMENT=production`, the backend rejects the default secret.
+
+## Database
+
+The schema is managed by Alembic:
+
+```bash
+PYTHONPATH=backend alembic upgrade head
+```
+
+The initial migration lives at `backend/alembic/versions/0001_initial_schema.py`. `docs/database-schema.sql` is only an operator note and does not initialize or seed the database.
+
+## Backend
+
+```bash
+python3.13 -m venv .venv313
+source .venv313/bin/activate
+pip install -r backend/requirements.txt
+PYTHONPATH=backend alembic upgrade head
+uvicorn app.main:app --app-dir backend --reload
+```
+
+API base URL: `http://localhost:8000/api/v1`
+
+Implemented API groups:
+
+- `GET /health`
+- `GET /me`
+- `GET /users`
+- `GET /projects`
+- `POST /projects`
+- `GET /projects/{project_id}`
+- `DELETE /projects/{project_id}`
+- `GET /projects/{project_id}/dashboard`
+- `GET|POST /projects/{project_id}/test-cases`
+- `GET|POST /projects/{project_id}/executions`
+- `GET|POST /projects/{project_id}/bug-reports`
+- `GET /projects/{project_id}/ai-analysis`
+- `GET|POST /projects/{project_id}/workflow-pipelines`
+- `GET|POST /projects/{project_id}/release-reports`
+- `GET|POST /integrations`
+
+Intentionally unimplemented endpoints return `501` with TODO detail:
+
+- `POST /projects/{project_id}/ai/generate-tests`
+- `POST /projects/{project_id}/scanner/website`
 
 ## Frontend
 
@@ -21,46 +83,33 @@ npm run dev
 
 Open `http://localhost:3000`.
 
-Key routes:
+Product routes fetch data from the backend:
 
-- `/` marketing site with hero, features, demo, testimonials, pricing, FAQ/blog/docs links
-- `/dashboard` analytics command center
-- `/generator` AI test case generator
-- `/scanner` website scanner and coverage map
-- `/executions` browser execution and replay
-- `/visual-regression` screenshot diff reports
-- `/api-testing` OpenAPI/Postman testing workspace
-- `/workflow` React Flow pipeline builder
-- `/reports` AI release report and root cause analysis
-- `/settings` organization, roles, integrations, billing, API keys, audit controls
+- `/dashboard`
+- `/generator`
+- `/scanner`
+- `/executions`
+- `/visual-regression`
+- `/api-testing`
+- `/workflow`
+- `/reports`
+- `/settings`
 
-## Backend
+If the backend is down, auth is missing, no project exists, or no rows are present, the UI displays an explicit empty/error state.
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r backend/requirements.txt
-uvicorn app.main:app --app-dir backend --reload
-```
-
-API base URL: `http://localhost:8000/api/v1`
-
-Example endpoints:
-
-- `POST /ai/generate-tests`
-- `POST /scanner/website`
-- `POST /executions`
-- `POST /executions/{execution_id}/bug-report`
-- `GET /reports/release/{release}`
-
-## Infrastructure
+## Docker
 
 ```bash
 docker compose up --build
 ```
 
-The database schema is in `docs/database-schema.sql`. Kubernetes manifests live under `infra/k8s`.
+The API container runs `alembic upgrade head` before starting Uvicorn. Docker Compose requires real `QAUTOAI_JWT_SECRET`, `QAUTOAI_API_TOKEN`, and `QAUTOAI_ORGANIZATION_ID` environment variables.
 
-## Production notes
+## Verification
 
-Wire Clerk or Auth.js for authentication, Stripe for billing, S3 for artifacts, Redis/RabbitMQ for distributed queues, and Playwright/Selenium worker pods for execution. The UI and API contracts are structured to support multi-agent workers for generation, execution, bug triage, root cause analysis, visual regression, and report generation.
+```bash
+npm run typecheck
+npm run build
+PYTHONPATH=backend .venv313/bin/pytest backend/tests
+PYTHONPATH=backend .venv313/bin/alembic history
+```
