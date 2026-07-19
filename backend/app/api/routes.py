@@ -1,7 +1,9 @@
+import asyncio
 import re
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +18,7 @@ from app.db.models import (
     OrganizationMember,
     Project,
     ProjectInputSource,
+    Repository,
     ReleaseReport,
     TestCase,
     User,
@@ -33,6 +36,10 @@ from app.models.schemas import (
     ExecutionRead,
     IntegrationCreate,
     IntegrationRead,
+    GitHubAuthorizationRead,
+    GitHubBranchRead,
+    GitHubPullRequestRead,
+    GitHubRepositoryRead,
     LoginRequest,
     OpenAPIImportRequest,
     OpenAPIImportResult,
@@ -41,6 +48,11 @@ from app.models.schemas import (
     ProjectInputSourceCreate,
     ProjectInputSourceRead,
     ProjectRead,
+    RepositoryCreate,
+    RepositoryAnalysisRequest,
+    RepositoryAnalysisResult,
+    RepositoryAnalysisSummary,
+    RepositoryRead,
     ReleaseReportCreate,
     ReleaseReportRead,
     SignupRequest,
@@ -54,6 +66,25 @@ from app.models.schemas import (
 )
 from app.services.openapi_importer import OpenAPIImportError, iter_operations, load_openapi_document, test_cases_for_operation
 from app.services.scanner import WebsiteScanner
+from app.services.github_oauth import (
+    GitHubOAuthError,
+    authorization_url as github_authorization_url,
+    decrypt_credentials,
+    encrypt_credentials,
+    exchange_code,
+    get_authenticated_user,
+    get_file_content,
+    get_repository,
+    get_repository_tree,
+    list_branches as list_github_branches,
+    list_open_pull_requests,
+    list_recent_commits,
+    list_repositories as list_github_repositories,
+    parse_oauth_state,
+    repository_full_name,
+)
+from app.core.config import get_settings
+from app.services.repository_analyzer import analyze_repository, api_route_from_path, extension, generated_test_cases, is_test_path
 
 router = APIRouter()
 SLUG_SEPARATOR_PATTERN = re.compile(r"[^a-z0-9]+")
@@ -96,6 +127,95 @@ async def ensure_project(session: AsyncSession, project_id: UUID, organization_i
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return project
+
+
+async def github_integration(session: AsyncSession, organization_id: UUID) -> Integration:
+    result = await session.execute(
+        select(Integration).where(
+            Integration.organization_id == organization_id,
+            Integration.provider == "github",
+            Integration.enabled.is_(True),
+        )
+    )
+    integration = result.scalar_one_or_none()
+    if integration is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="GitHub is not connected for this organization")
+    return integration
+
+
+def github_repository_read(repository: dict) -> GitHubRepositoryRead:
+    try:
+        return GitHubRepositoryRead(
+            id=int(repository["id"]),
+            full_name=str(repository["full_name"]),
+            html_url=str(repository["html_url"]),
+            clone_url=str(repository["clone_url"]),
+            default_branch=str(repository["default_branch"]),
+            private=bool(repository["private"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="GitHub returned an invalid repository") from exc
+
+
+def github_pull_request_read(repository: Repository, pull_request: dict) -> GitHubPullRequestRead:
+    try:
+        user = pull_request.get("user") if isinstance(pull_request.get("user"), dict) else {}
+        base = pull_request.get("base") if isinstance(pull_request.get("base"), dict) else {}
+        head = pull_request.get("head") if isinstance(pull_request.get("head"), dict) else {}
+        return GitHubPullRequestRead(
+            repository_id=repository.id,
+            repository_url=repository.url,
+            number=int(pull_request["number"]),
+            title=str(pull_request["title"]),
+            url=str(pull_request["html_url"]),
+            state=str(pull_request.get("state") or "open"),
+            draft=bool(pull_request.get("draft")),
+            author=str(user["login"]) if user.get("login") else None,
+            base_branch=str(base["ref"]) if base.get("ref") else None,
+            head_branch=str(head["ref"]) if head.get("ref") else None,
+            updated_at=pull_request.get("updated_at"),
+            created_at=pull_request.get("created_at"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="GitHub returned an invalid pull request") from exc
+
+
+def github_callback_redirect(result: str, message: str | None = None) -> RedirectResponse:
+    from urllib.parse import urlencode
+
+    base_url = get_settings().frontend_app_url.rstrip("/")
+    query = {"github": result}
+    if message:
+        query["message"] = message[:300]
+    return RedirectResponse(f"{base_url}/settings?{urlencode(query)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+async def ensure_repository(session: AsyncSession, project_id: UUID, repository_id: UUID) -> Repository:
+    result = await session.execute(select(Repository).where(Repository.id == repository_id, Repository.project_id == project_id))
+    repository = result.scalar_one_or_none()
+    if repository is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    if repository.provider != "github":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Repository analysis is only available for GitHub repositories")
+    return repository
+
+
+def analysis_source_paths(tree: list[dict]) -> list[str]:
+    candidates: list[str] = []
+    for entry in tree:
+        path = entry.get("path")
+        if entry.get("type") != "blob" or not isinstance(path, str) or extension(path) not in {".py", ".js", ".jsx", ".ts", ".tsx"}:
+            continue
+        lower = path.lower()
+        filename = lower.rsplit("/", 1)[-1]
+        if (
+            api_route_from_path(path)
+            or is_test_path(path)
+            or filename in {"app.tsx", "app.jsx", "app.js", "main.tsx", "main.jsx", "main.js", "index.tsx", "index.jsx"}
+            or any(token in lower for token in ("api", "route", "router", "controller", "playwright", "cypress"))
+        ):
+            candidates.append(path)
+    return sorted(candidates)[:40]
 
 
 @router.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
@@ -219,6 +339,237 @@ async def get_project(
     session: AsyncSession = Depends(get_session),
 ) -> ProjectRead:
     return ProjectRead.model_validate(await ensure_project(session, project_id, principal.organization_id))
+
+
+@router.get("/projects/{project_id}/repositories", response_model=list[RepositoryRead])
+async def list_project_repositories(
+    project_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[RepositoryRead]:
+    await ensure_project(session, project_id, principal.organization_id)
+    result = await session.execute(select(Repository).where(Repository.project_id == project_id).order_by(Repository.created_at.desc()))
+    return [RepositoryRead.model_validate(row) for row in result.scalars().all()]
+
+
+@router.get("/projects/{project_id}/github/pull-requests", response_model=list[GitHubPullRequestRead])
+async def list_project_github_pull_requests(
+    project_id: UUID,
+    repository_id: UUID | None = Query(default=None),
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[GitHubPullRequestRead]:
+    await ensure_project(session, project_id, principal.organization_id)
+    integration = await github_integration(session, principal.organization_id)
+    if repository_id is not None:
+        repositories = [await ensure_repository(session, project_id, repository_id)]
+    else:
+        repositories_result = await session.execute(
+            select(Repository).where(Repository.project_id == project_id, Repository.provider == "github").order_by(Repository.created_at.desc())
+        )
+        repositories = repositories_result.scalars().all()
+    if not repositories:
+        return []
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        pull_request_groups = await asyncio.gather(
+            *(list_open_pull_requests(credentials["access_token"], repository_full_name(repository.url)) for repository in repositories)
+        )
+    except GitHubOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    pull_requests = [
+        github_pull_request_read(repository, pull_request)
+        for repository, group in zip(repositories, pull_request_groups, strict=True)
+        for pull_request in group
+    ]
+    return sorted(pull_requests, key=lambda pull_request: pull_request.updated_at or pull_request.created_at, reverse=True)
+
+
+@router.post("/projects/{project_id}/repositories/github", response_model=RepositoryRead, status_code=status.HTTP_201_CREATED)
+async def attach_github_repository(
+    project_id: UUID,
+    payload: RepositoryCreate,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> RepositoryRead:
+    if payload.provider.lower() != "github":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="This endpoint only supports GitHub repositories")
+    await ensure_project(session, project_id, principal.organization_id)
+    integration = await github_integration(session, principal.organization_id)
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        remote_repository = await get_repository(credentials["access_token"], payload.full_name)
+    except GitHubOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    repository_url = str(remote_repository["clone_url"])
+    existing = await session.execute(
+        select(Repository).where(Repository.project_id == project_id, Repository.provider == "github", Repository.url == repository_url)
+    )
+    if existing.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This GitHub repository is already attached to the project")
+
+    repository = Repository(
+        project_id=project_id,
+        provider="github",
+        url=repository_url,
+        default_branch=str(remote_repository.get("default_branch") or "main"),
+    )
+    source = ProjectInputSource(
+        project_id=project_id,
+        source_type="github",
+        name=str(remote_repository.get("full_name") or payload.full_name),
+        uri=str(remote_repository.get("html_url") or ""),
+        status="completed",
+        metadata_json={
+            "repository_id": remote_repository.get("id"),
+            "default_branch": remote_repository.get("default_branch"),
+            "private": bool(remote_repository.get("private")),
+        },
+    )
+    session.add_all([repository, source])
+    await session.commit()
+    await session.refresh(repository)
+    return RepositoryRead.model_validate(repository)
+
+
+@router.delete("/projects/{project_id}/repositories/{repository_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def detach_project_repository(
+    project_id: UUID,
+    repository_id: UUID,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    await ensure_project(session, project_id, principal.organization_id)
+    result = await session.execute(select(Repository).where(Repository.id == repository_id, Repository.project_id == project_id))
+    repository = result.scalar_one_or_none()
+    if repository is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    await session.delete(repository)
+    await session.commit()
+
+
+@router.get("/projects/{project_id}/repositories/{repository_id}/github/branches", response_model=list[GitHubBranchRead])
+async def github_repository_branches(
+    project_id: UUID,
+    repository_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[GitHubBranchRead]:
+    await ensure_project(session, project_id, principal.organization_id)
+    repository = await ensure_repository(session, project_id, repository_id)
+    integration = await github_integration(session, principal.organization_id)
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        branches = await list_github_branches(credentials["access_token"], repository_full_name(repository.url))
+        return [GitHubBranchRead(name=branch["name"], protected=bool(branch.get("protected"))) for branch in branches]
+    except GitHubOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.get("/projects/{project_id}/repositories/{repository_id}/analysis", response_model=RepositoryAnalysisSummary)
+async def latest_repository_analysis(
+    project_id: UUID,
+    repository_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> RepositoryAnalysisSummary:
+    await ensure_project(session, project_id, principal.organization_id)
+    await ensure_repository(session, project_id, repository_id)
+    result = await session.execute(
+        select(AIAnalysis)
+        .where(
+            AIAnalysis.project_id == project_id,
+            AIAnalysis.kind == "github_repository_analysis",
+            AIAnalysis.input_ref == str(repository_id),
+        )
+        .order_by(AIAnalysis.created_at.desc())
+        .limit(1)
+    )
+    analysis = result.scalar_one_or_none()
+    return RepositoryAnalysisSummary(analysis=AIAnalysisRead.model_validate(analysis) if analysis else None)
+
+
+@router.post(
+    "/projects/{project_id}/repositories/{repository_id}/analysis",
+    response_model=RepositoryAnalysisResult,
+    status_code=status.HTTP_201_CREATED,
+)
+async def analyze_github_repository(
+    project_id: UUID,
+    repository_id: UUID,
+    payload: RepositoryAnalysisRequest,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> RepositoryAnalysisResult:
+    await ensure_project(session, project_id, principal.organization_id)
+    repository = await ensure_repository(session, project_id, repository_id)
+    integration = await github_integration(session, principal.organization_id)
+    branch = payload.branch or repository.default_branch
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        access_token = credentials["access_token"]
+        full_name = repository_full_name(repository.url)
+        tree_result, commits, pull_requests = await asyncio.gather(
+            get_repository_tree(access_token, full_name, branch),
+            list_recent_commits(access_token, full_name, branch),
+            list_open_pull_requests(access_token, full_name),
+        )
+        tree = [entry for entry in tree_result["tree"] if isinstance(entry, dict)]
+        source_contents: dict[str, str] = {}
+        content_paths = analysis_source_paths(tree)
+        content_results = await asyncio.gather(
+            *(get_file_content(access_token, full_name, path, branch) for path in content_paths),
+            return_exceptions=True,
+        )
+        for path, content in zip(content_paths, content_results, strict=True):
+            if isinstance(content, str):
+                source_contents[path] = content
+        output = analyze_repository(
+            repository_id=str(repository.id),
+            repository_url=repository.url,
+            full_name=full_name,
+            branch=branch,
+            paths=[entry.get("path", "") for entry in tree if isinstance(entry.get("path"), str)],
+            contents=source_contents,
+            tree_truncated=bool(tree_result.get("truncated")),
+            commits=commits,
+            pull_requests=pull_requests,
+        )
+    except GitHubOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    analysis = AIAnalysis(
+        project_id=project_id,
+        kind="github_repository_analysis",
+        input_ref=str(repository.id),
+        output=output,
+    )
+    session.add(analysis)
+    created_test_cases: list[TestCase] = []
+    if payload.generate_test_cases:
+        existing_result = await session.execute(select(TestCase).where(TestCase.project_id == project_id))
+        existing_keys = {
+            test_case.source_trace.get("dedupe_key")
+            for test_case in existing_result.scalars().all()
+            if isinstance(test_case.source_trace, dict) and test_case.source_trace.get("dedupe_key")
+        }
+        for test_case_payload in generated_test_cases(output):
+            if test_case_payload["source_trace"]["dedupe_key"] in existing_keys:
+                continue
+            test_case = TestCase(project_id=project_id, **test_case_payload)
+            session.add(test_case)
+            created_test_cases.append(test_case)
+
+    await session.commit()
+    await session.refresh(analysis)
+    for test_case in created_test_cases:
+        await session.refresh(test_case)
+    return RepositoryAnalysisResult(
+        analysis=AIAnalysisRead.model_validate(analysis),
+        created_test_cases=[TestCaseRead.model_validate(test_case) for test_case in created_test_cases],
+    )
 
 
 @router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -572,12 +923,105 @@ async def list_integrations(
     return [IntegrationRead.model_validate(row) for row in result.scalars().all()]
 
 
+@router.get("/integrations/github/authorize", response_model=GitHubAuthorizationRead)
+async def authorize_github(
+    principal: Principal = Depends(require_roles("admin", "manager")),
+) -> GitHubAuthorizationRead:
+    try:
+        return GitHubAuthorizationRead(authorization_url=github_authorization_url(principal.user.id, principal.organization_id))
+    except GitHubOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+@router.get("/integrations/github/callback", include_in_schema=False)
+async def github_callback(
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    error_description: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> RedirectResponse:
+    if error:
+        return github_callback_redirect("error", error_description or error)
+    if not code or not state:
+        return github_callback_redirect("error", "GitHub did not return an authorization code")
+
+    try:
+        user_id, organization_id = parse_oauth_state(state)
+        membership_result = await session.execute(
+            select(OrganizationMember).where(
+                OrganizationMember.user_id == user_id,
+                OrganizationMember.organization_id == organization_id,
+                OrganizationMember.role.in_(("admin", "manager")),
+            )
+        )
+        if membership_result.scalar_one_or_none() is None:
+            return github_callback_redirect("error", "You no longer have permission to connect GitHub for this organization")
+
+        token_payload = await exchange_code(code)
+        account = await get_authenticated_user(str(token_payload["access_token"]))
+        config = {
+            "account_id": account.get("id"),
+            "account_login": account.get("login"),
+            "avatar_url": account.get("avatar_url"),
+            "scopes": [scope.strip() for scope in str(token_payload.get("scope") or "").split(",") if scope.strip()],
+        }
+        credentials = encrypt_credentials(
+            {
+                "access_token": token_payload["access_token"],
+                "token_type": token_payload.get("token_type"),
+                "scope": token_payload.get("scope"),
+            }
+        )
+        existing_result = await session.execute(
+            select(Integration).where(Integration.organization_id == organization_id, Integration.provider == "github")
+        )
+        integration = existing_result.scalar_one_or_none()
+        if integration is None:
+            integration = Integration(
+                organization_id=organization_id,
+                provider="github",
+                config=config,
+                encrypted_credentials=credentials,
+                enabled=True,
+            )
+            session.add(integration)
+        else:
+            integration.config = config
+            integration.encrypted_credentials = credentials
+            integration.enabled = True
+        await session.commit()
+    except GitHubOAuthError as exc:
+        await session.rollback()
+        return github_callback_redirect("error", str(exc))
+    except Exception:
+        await session.rollback()
+        return github_callback_redirect("error", "GitHub could not be connected. Please try again.")
+    return github_callback_redirect("connected")
+
+
+@router.get("/integrations/github/repositories", response_model=list[GitHubRepositoryRead])
+async def github_repositories(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[GitHubRepositoryRead]:
+    integration = await github_integration(session, principal.organization_id)
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        repositories = await list_github_repositories(credentials["access_token"])
+        return [github_repository_read(repository) for repository in repositories]
+    except GitHubOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
 @router.post("/integrations", response_model=IntegrationRead, status_code=status.HTTP_201_CREATED)
 async def create_integration(
     payload: IntegrationCreate,
     principal: Principal = Depends(require_roles("admin", "manager")),
     session: AsyncSession = Depends(get_session),
 ) -> IntegrationRead:
+    if payload.provider.lower() == "github":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Use the GitHub OAuth connection flow")
     integration = Integration(organization_id=principal.organization_id, **payload.model_dump())
     session.add(integration)
     await session.commit()

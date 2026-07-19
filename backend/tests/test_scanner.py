@@ -1,4 +1,6 @@
-from app.services.scanner import PageParser, build_coverage_map, classify_workflows, normalize_url
+import httpx
+
+from app.services.scanner import PageParser, build_coverage_map, classify_workflows, normalize_url, response_error_message
 
 
 def test_page_parser_detects_navigation_and_controls():
@@ -46,3 +48,13 @@ def test_normalize_url_rejects_non_pages():
     assert normalize_url("mailto:test@example.com") is None
     assert normalize_url("https://example.com/app.js") is None
     assert normalize_url("https://example.com/path#section") == "https://example.com/path"
+
+
+def test_response_error_message_detects_cloudflare_challenge():
+    response = httpx.Response(
+        403,
+        headers={"server": "cloudflare", "cf-mitigated": "challenge", "content-type": "text/html"},
+        request=httpx.Request("GET", "https://example.com"),
+    )
+
+    assert response_error_message(response) == "Blocked by Cloudflare or a browser verification challenge"

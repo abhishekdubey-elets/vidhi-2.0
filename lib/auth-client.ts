@@ -46,6 +46,18 @@ export function persistAuthSession(session: AuthResponse) {
   );
 }
 
+export function getStoredAuthSession() {
+  return {
+    accessToken: localStorage.getItem("qautoai.accessToken"),
+    organizationId: localStorage.getItem("qautoai.organizationId"),
+    projectId: localStorage.getItem("qautoai.projectId")
+  };
+}
+
+export function persistSelectedProject(projectId: string) {
+  localStorage.setItem("qautoai.projectId", projectId);
+}
+
 export async function readApiError(response: Response) {
   try {
     const body = await response.json();

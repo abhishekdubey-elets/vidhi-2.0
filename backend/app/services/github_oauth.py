@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from urllib.parse import quote, urlencode, urlparse
+from uuid import UUID
+
+import httpx
+import jwt
+from cryptography.fernet import Fernet, InvalidToken
+
+from app.core.config import get_settings
+
+GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+GITHUB_API_URL = "https://api.github.com"
+GITHUB_API_VERSION = "2022-11-28"
+GITHUB_OAUTH_AUDIENCE = "qautoai-github-oauth"
+
+
+class GitHubOAuthError(ValueError):
+    pass
+
+
+def github_is_configured() -> bool:
+    settings = get_settings()
+    return bool(
+        settings.github_oauth_client_id
+        and settings.github_oauth_client_secret
+        and settings.github_oauth_callback_url
+        and settings.integration_encryption_key
+    )
+
+
+def credential_cipher() -> Fernet:
+    settings = get_settings()
+    if not settings.integration_encryption_key:
+        raise GitHubOAuthError("GitHub integration encryption is not configured")
+    try:
+        return Fernet(settings.integration_encryption_key.encode("ascii"))
+    except (TypeError, ValueError) as exc:
+        raise GitHubOAuthError("QAUTOAI_INTEGRATION_ENCRYPTION_KEY must be a valid Fernet key") from exc
+
+
+def encrypt_credentials(credentials: dict[str, Any]) -> str:
+    import json
+
+    return credential_cipher().encrypt(json.dumps(credentials, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+def decrypt_credentials(encrypted_credentials: str | None) -> dict[str, Any]:
+    import json
+
+    if not encrypted_credentials:
+        raise GitHubOAuthError("GitHub integration credentials are unavailable")
+    try:
+        decoded = credential_cipher().decrypt(encrypted_credentials.encode("ascii"))
+        credentials = json.loads(decoded.decode("utf-8"))
+    except (InvalidToken, UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise GitHubOAuthError("GitHub integration credentials could not be decrypted") from exc
+    if not isinstance(credentials, dict) or not isinstance(credentials.get("access_token"), str):
+        raise GitHubOAuthError("GitHub integration credentials are invalid")
+    return credentials
+
+
+def create_oauth_state(user_id: UUID, organization_id: UUID) -> str:
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(user_id),
+            "org_id": str(organization_id),
+            "aud": GITHUB_OAUTH_AUDIENCE,
+            "iat": now,
+            "exp": now + timedelta(minutes=10),
+        },
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+
+
+def parse_oauth_state(state: str) -> tuple[UUID, UUID]:
+    settings = get_settings()
+    try:
+        payload = jwt.decode(
+            state,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            audience=GITHUB_OAUTH_AUDIENCE,
+        )
+        return UUID(payload["sub"]), UUID(payload["org_id"])
+    except (jwt.PyJWTError, KeyError, ValueError) as exc:
+        raise GitHubOAuthError("GitHub OAuth state is invalid or expired") from exc
+
+
+def authorization_url(user_id: UUID, organization_id: UUID) -> str:
+    settings = get_settings()
+    if not github_is_configured():
+        raise GitHubOAuthError("GitHub OAuth is not configured on this server")
+    credential_cipher()
+    query = urlencode(
+        {
+            "client_id": settings.github_oauth_client_id,
+            "redirect_uri": settings.github_oauth_callback_url,
+            "scope": "repo read:org",
+            "state": create_oauth_state(user_id, organization_id),
+        }
+    )
+    return f"{GITHUB_AUTHORIZE_URL}?{query}"
+
+
+async def exchange_code(code: str) -> dict[str, Any]:
+    settings = get_settings()
+    if not github_is_configured():
+        raise GitHubOAuthError("GitHub OAuth is not configured on this server")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+            response = await client.post(
+                GITHUB_TOKEN_URL,
+                headers={"accept": "application/json"},
+                data={
+                    "client_id": settings.github_oauth_client_id,
+                    "client_secret": settings.github_oauth_client_secret,
+                    "code": code,
+                    "redirect_uri": settings.github_oauth_callback_url,
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub authorization service could not be reached") from exc
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise GitHubOAuthError("GitHub returned an invalid OAuth token response") from exc
+    if response.is_error or not isinstance(payload, dict) or not payload.get("access_token"):
+        raise GitHubOAuthError(str(payload.get("error_description") or payload.get("error") or "GitHub authorization failed"))
+    return payload
+
+
+def github_headers(access_token: str) -> dict[str, str]:
+    return {
+        "accept": "application/vnd.github+json",
+        "authorization": f"Bearer {access_token}",
+        "x-github-api-version": GITHUB_API_VERSION,
+    }
+
+
+async def get_authenticated_user(access_token: str) -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+            response = await client.get(f"{GITHUB_API_URL}/user", headers=github_headers(access_token))
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub account details could not be retrieved") from exc
+    if response.is_error:
+        raise GitHubOAuthError("GitHub account details could not be retrieved")
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("login"), str):
+        raise GitHubOAuthError("GitHub account details were invalid")
+    return payload
+
+
+async def list_repositories(access_token: str) -> list[dict[str, Any]]:
+    payload = await github_get(
+        access_token,
+        "/user/repos",
+        {"affiliation": "owner,collaborator,organization_member", "per_page": 100, "sort": "updated", "direction": "desc"},
+    )
+    if not isinstance(payload, list):
+        raise GitHubOAuthError("GitHub repositories response was invalid")
+    return [repository for repository in payload if isinstance(repository, dict)]
+
+
+async def get_repository(access_token: str, full_name: str) -> dict[str, Any]:
+    if "/" not in full_name or full_name.startswith("/") or full_name.endswith("/"):
+        raise GitHubOAuthError("GitHub repository name must use owner/repository format")
+    payload = await github_get(access_token, f"/repos/{quote(full_name, safe='/')}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("clone_url"), str):
+        raise GitHubOAuthError("GitHub repository response was invalid")
+    return payload
+
+
+def repository_full_name(repository_url: str) -> str:
+    parsed = urlparse(repository_url)
+    if parsed.hostname not in {"github.com", "www.github.com"}:
+        raise GitHubOAuthError("Attached repository must use a GitHub URL")
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    if len(parts) != 2:
+        raise GitHubOAuthError("Attached repository URL is invalid")
+    owner, repository = parts
+    if repository.endswith(".git"):
+        repository = repository[:-4]
+    if not owner or not repository:
+        raise GitHubOAuthError("Attached repository URL is invalid")
+    return f"{owner}/{repository}"
+
+
+async def github_get(access_token: str, path: str, params: dict[str, Any] | None = None) -> Any:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.get(f"{GITHUB_API_URL}{path}", headers=github_headers(access_token), params=params)
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub could not be reached. Check the backend network connection and retry.") from exc
+    if response.status_code == 404:
+        raise GitHubOAuthError("GitHub resource was not found or is not accessible")
+    if response.status_code == 403:
+        raise GitHubOAuthError("GitHub denied this request or rate limited the integration")
+    if response.is_error:
+        raise GitHubOAuthError("GitHub request failed")
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise GitHubOAuthError("GitHub returned an invalid response") from exc
+
+
+async def list_branches(access_token: str, full_name: str) -> list[dict[str, Any]]:
+    payload = await github_get(access_token, f"/repos/{quote(full_name, safe='/')}/branches", {"per_page": 100})
+    if not isinstance(payload, list):
+        raise GitHubOAuthError("GitHub branches response was invalid")
+    return [branch for branch in payload if isinstance(branch, dict) and isinstance(branch.get("name"), str)]
+
+
+async def get_repository_tree(access_token: str, full_name: str, branch: str) -> dict[str, Any]:
+    payload = await github_get(
+        access_token,
+        f"/repos/{quote(full_name, safe='/')}/git/trees/{quote(branch, safe='')}",
+        {"recursive": "1"},
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("tree"), list):
+        raise GitHubOAuthError("GitHub repository tree response was invalid")
+    return payload
+
+
+async def get_file_content(access_token: str, full_name: str, path: str, branch: str) -> str:
+    import base64
+
+    payload = await github_get(
+        access_token,
+        f"/repos/{quote(full_name, safe='/')}/contents/{quote(path, safe='/')}",
+        {"ref": branch},
+    )
+    if not isinstance(payload, dict) or payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+        raise GitHubOAuthError("GitHub file response was invalid")
+    try:
+        return base64.b64decode(payload["content"]).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise GitHubOAuthError("GitHub source file could not be decoded") from exc
+
+
+async def list_recent_commits(access_token: str, full_name: str, branch: str) -> list[dict[str, Any]]:
+    payload = await github_get(
+        access_token,
+        f"/repos/{quote(full_name, safe='/')}/commits",
+        {"sha": branch, "per_page": 25},
+    )
+    if not isinstance(payload, list):
+        raise GitHubOAuthError("GitHub commits response was invalid")
+    return [commit for commit in payload if isinstance(commit, dict)]
+
+
+async def list_open_pull_requests(access_token: str, full_name: str) -> list[dict[str, Any]]:
+    payload = await github_get(
+        access_token,
+        f"/repos/{quote(full_name, safe='/')}/pulls",
+        {"state": "open", "per_page": 50},
+    )
+    if not isinstance(payload, list):
+        raise GitHubOAuthError("GitHub pull requests response was invalid")
+    return [pull_request for pull_request in payload if isinstance(pull_request, dict)]

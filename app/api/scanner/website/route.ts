@@ -3,21 +3,29 @@ import { NextResponse } from "next/server";
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 
 export async function POST(request: Request) {
-  const token = process.env.QAUTOAI_API_TOKEN;
-  const organizationId = process.env.QAUTOAI_ORGANIZATION_ID;
-  const projectId = process.env.QAUTOAI_PROJECT_ID;
+  const body = await request.json();
+  const authorization = request.headers.get("authorization");
+  const token = authorization?.replace(/^Bearer\s+/i, "") || process.env.QAUTOAI_API_TOKEN;
+  const organizationId = request.headers.get("x-qautoai-organization-id") || process.env.QAUTOAI_ORGANIZATION_ID;
+  const projectId = body.projectId || process.env.QAUTOAI_PROJECT_ID;
 
-  if (!token || !organizationId || !projectId) {
+  if (!token || !organizationId) {
     return NextResponse.json(
       {
-        detail:
-          "Scanner requires QAUTOAI_API_TOKEN, QAUTOAI_ORGANIZATION_ID, and QAUTOAI_PROJECT_ID on the Next.js server."
+        detail: "Log in or sign up before running a website scan."
       },
-      { status: 503 }
+      { status: 401 }
     );
   }
 
-  const body = await request.json();
+  if (!projectId) {
+    return NextResponse.json(
+      {
+        detail: "Create or select a project before running a website scan."
+      },
+      { status: 422 }
+    );
+  }
 
   const response = await fetch(`${API_URL}/projects/${projectId}/scanner/website`, {
     method: "POST",

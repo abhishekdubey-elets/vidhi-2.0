@@ -8,6 +8,15 @@ from urllib.parse import urldefrag, urljoin, urlparse
 import httpx
 
 
+BROWSER_HEADERS = {
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "en-US,en;q=0.9",
+    "cache-control": "no-cache",
+    "user-agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+}
 INTERACTIVE_INPUT_TYPES = {"button", "submit", "reset", "checkbox", "radio", "file", "image"}
 WORKFLOW_KEYWORDS = {
     "auth": ("login", "signin", "signup", "register", "password", "logout", "account"),
@@ -183,6 +192,22 @@ def same_origin(url: str, origin: str) -> bool:
     return parsed.scheme == root.scheme and parsed.netloc == root.netloc
 
 
+def response_error_message(response: httpx.Response) -> str:
+    server = response.headers.get("server", "").lower()
+    mitigated = response.headers.get("cf-mitigated", "").lower()
+    content_type = response.headers.get("content-type", "unknown content type")
+
+    if response.status_code == 403 and (mitigated == "challenge" or "cloudflare" in server):
+        return "Blocked by Cloudflare or a browser verification challenge"
+    if response.status_code in {401, 403}:
+        return "Access denied by the target site"
+    if response.status_code == 429:
+        return "Rate limited by the target site"
+    if response.status_code >= 400:
+        return f"HTTP {response.status_code} from target site"
+    return f"Skipped non-HTML response ({content_type})"
+
+
 def classify_workflows(page: PageScan) -> set[str]:
     haystack = " ".join(
         [
@@ -234,7 +259,7 @@ class WebsiteScanner:
         async with httpx.AsyncClient(
             follow_redirects=True,
             timeout=httpx.Timeout(12.0),
-            headers={"user-agent": "QAutoAI-WebsiteScanner/1.0"},
+            headers=BROWSER_HEADERS,
         ) as client:
             while queue and len(visited) < max_pages:
                 current, depth = queue.popleft()
@@ -246,9 +271,10 @@ class WebsiteScanner:
                     response = await client.get(current)
                     content_type = response.headers.get("content-type", "")
                     if response.status_code >= 400:
-                        errors.append({"url": current, "status": response.status_code, "message": "HTTP error"})
+                        errors.append({"url": current, "status": response.status_code, "message": response_error_message(response)})
                         continue
                     if "text/html" not in content_type:
+                        errors.append({"url": current, "status": response.status_code, "message": response_error_message(response)})
                         continue
                 except httpx.HTTPError as exc:
                     errors.append({"url": current, "message": str(exc)})

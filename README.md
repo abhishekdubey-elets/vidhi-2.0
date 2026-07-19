@@ -76,6 +76,13 @@ Implemented API groups:
 - `GET|POST /projects/{project_id}/workflow-pipelines`
 - `GET|POST /projects/{project_id}/release-reports`
 - `GET|POST /integrations`
+- `GET /integrations/github/authorize`
+- `GET /integrations/github/repositories`
+- `GET|POST /projects/{project_id}/repositories`
+- `POST /projects/{project_id}/repositories/github`
+- `GET /projects/{project_id}/repositories/{repository_id}/github/branches`
+- `GET|POST /projects/{project_id}/repositories/{repository_id}/analysis`
+- `GET /projects/{project_id}/github/pull-requests`
 
 Intentionally unimplemented endpoints return `501` with TODO detail:
 
@@ -105,6 +112,22 @@ Product routes fetch data from the backend:
 - `/settings`
 
 If the backend is down, auth is missing, no project exists, or no rows are present, the UI displays an explicit empty/error state.
+
+## GitHub Integration
+
+Create a GitHub OAuth App and configure its authorization callback URL as:
+
+```text
+http://localhost:8000/api/v1/integrations/github/callback
+```
+
+For a deployed environment, use that environment's public API URL instead. Set `QAUTOAI_GITHUB_OAUTH_CLIENT_ID`, `QAUTOAI_GITHUB_OAUTH_CLIENT_SECRET`, `QAUTOAI_GITHUB_OAUTH_CALLBACK_URL`, `QAUTOAI_FRONTEND_APP_URL`, and a unique `QAUTOAI_INTEGRATION_ENCRYPTION_KEY`. Generate the encryption key with:
+
+```bash
+python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+Then log in as an organization admin or manager, open `/settings`, select **Connect GitHub**, authorize at GitHub, and attach an accessible repository to a project. OAuth tokens are never returned to the browser and are encrypted before storage. Select **Analyze** for an attached repository, choose a real GitHub branch, and index it to persist source-tree routes, components, API endpoints, existing tests, recent commits, and open pull requests. The analyzer can create deduplicated Playwright draft cases from detected routes and API endpoints. GitHub's OAuth web flow uses the configured callback and signed `state`; repository discovery uses the authenticated-user repositories API. [GitHub OAuth documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) and [repository API documentation](https://docs.github.com/en/rest/repos/repos?apiVersion=latest).
 
 ## Docker
 

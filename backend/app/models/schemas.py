@@ -261,6 +261,68 @@ class IntegrationRead(ORMModel):
     updated_at: datetime
 
 
+class GitHubAuthorizationRead(BaseModel):
+    authorization_url: str
+
+
+class GitHubRepositoryRead(BaseModel):
+    id: int
+    full_name: str
+    html_url: str
+    clone_url: str
+    default_branch: str
+    private: bool
+
+
+class GitHubPullRequestRead(BaseModel):
+    repository_id: UUID
+    repository_url: str
+    number: int
+    title: str
+    url: str
+    state: str
+    draft: bool
+    author: str | None = None
+    base_branch: str | None = None
+    head_branch: str | None = None
+    updated_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+class RepositoryCreate(BaseModel):
+    provider: str = Field(min_length=1, max_length=80)
+    full_name: str = Field(min_length=1, max_length=500)
+
+
+class RepositoryRead(ORMModel):
+    id: UUID
+    project_id: UUID
+    provider: str
+    url: str
+    default_branch: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class GitHubBranchRead(BaseModel):
+    name: str
+    protected: bool
+
+
+class RepositoryAnalysisRequest(BaseModel):
+    branch: str | None = Field(default=None, max_length=255)
+    generate_test_cases: bool = True
+
+
+class RepositoryAnalysisResult(BaseModel):
+    analysis: AIAnalysisRead
+    created_test_cases: list[TestCaseRead]
+
+
+class RepositoryAnalysisSummary(BaseModel):
+    analysis: AIAnalysisRead | None = None
+
+
 class DashboardMetrics(BaseModel):
     total_test_cases: int
     active_test_cases: int

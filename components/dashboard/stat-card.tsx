@@ -4,12 +4,12 @@ import { Card, CardContent } from "@/components/ui/card";
 export function StatCard({
   label,
   value,
-  delta,
+  detail,
   tone
 }: {
   label: string;
   value: string;
-  delta: string;
+  detail: string;
   tone: "green" | "cyan" | "amber";
 }) {
   return (
@@ -17,7 +17,7 @@ export function StatCard({
       <CardContent className="p-4">
         <div className="flex items-start justify-between gap-3">
           <span className="text-sm text-muted-foreground">{label}</span>
-          <Badge tone={tone}>{delta}</Badge>
+          <Badge tone={tone}>{detail}</Badge>
         </div>
         <div className="mt-4 text-2xl font-semibold tracking-tight">{value}</div>
       </CardContent>

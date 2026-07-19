@@ -13,3 +13,4 @@ PyYAML==6.0.3
 openai==1.101.0
 PyJWT==2.10.1
 alembic==1.16.5
+cryptography==45.0.6

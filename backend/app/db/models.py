@@ -203,6 +203,7 @@ class Integration(Base, TimestampMixin):
     organization_id = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
     provider: Mapped[str] = mapped_column(String(80), nullable=False)
     config: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    encrypted_credentials: Mapped[str | None] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
