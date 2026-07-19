@@ -21,6 +21,16 @@ type Integration = {
 type GitHubRepository = { id: number; full_name: string; html_url: string; clone_url: string; default_branch: string; private: boolean };
 type AttachedRepository = { id: string; project_id: string; provider: string; url: string; default_branch: string };
 type GitHubBranch = { name: string; protected: boolean };
+type GitHubAppStatus = {
+  configured: boolean;
+  installed: boolean;
+  installation_id?: string | null;
+  account_login?: string | null;
+  account_type?: string | null;
+  webhook_events_received: number;
+  latest_webhook_event?: string | null;
+  latest_webhook_at?: string | null;
+};
 type AnalysisOutput = {
   summary?: string;
   repository?: { id: string; url: string; full_name: string; branch: string };
@@ -49,6 +59,7 @@ function SettingsPageContent() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
   const [github, setGithub] = useState<Integration | null>(null);
+  const [githubApp, setGithubApp] = useState<GitHubAppStatus | null>(null);
   const [githubRepositories, setGithubRepositories] = useState<GitHubRepository[]>([]);
   const [attachedRepositories, setAttachedRepositories] = useState<AttachedRepository[]>([]);
   const [repositoryName, setRepositoryName] = useState("");
@@ -59,6 +70,7 @@ function SettingsPageContent() {
   const [generatingTests, setGeneratingTests] = useState(true);
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
+  const [installingGitHubApp, setInstallingGitHubApp] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
@@ -115,6 +127,7 @@ function SettingsPageContent() {
   useEffect(() => {
     const callbackResult = searchParams.get("github");
     if (callbackResult === "connected") setSuccess("GitHub connected successfully. Select a repository to attach it to a project.");
+    if (callbackResult === "app-connected") setSuccess("GitHub App installed successfully. Select an allowed repository to attach it to a project.");
     if (callbackResult === "error") setError(searchParams.get("message") || "GitHub connection was not completed.");
   }, [searchParams]);
 
@@ -127,25 +140,29 @@ function SettingsPageContent() {
         return;
       }
       try {
-        const [projectsResponse, integrationsResponse] = await Promise.all([
+        const [projectsResponse, integrationsResponse, githubAppResponse] = await Promise.all([
           fetch(`${apiBaseUrl}/projects`, { headers }),
-          fetch(`${apiBaseUrl}/integrations`, { headers })
+          fetch(`${apiBaseUrl}/integrations`, { headers }),
+          fetch(`${apiBaseUrl}/integrations/github-app/status`, { headers })
         ]);
         if (!projectsResponse.ok) throw new Error(await readApiError(projectsResponse));
         if (!integrationsResponse.ok) throw new Error(await readApiError(integrationsResponse));
+        if (!githubAppResponse.ok) throw new Error(await readApiError(githubAppResponse));
         const availableProjects = (await projectsResponse.json()) as Project[];
         const integrations = (await integrationsResponse.json()) as Integration[];
+        const appStatus = (await githubAppResponse.json()) as GitHubAppStatus;
         const selectedProjectId = localStorage.getItem("qautoai.projectId");
         const selectedProject = availableProjects.find((project) => project.id === selectedProjectId) ?? availableProjects[0];
         const githubIntegration = integrations.find((integration) => integration.provider === "github" && integration.enabled) ?? null;
         setProjects(availableProjects);
         setGithub(githubIntegration);
+        setGithubApp(appStatus);
         if (selectedProject) {
           setProjectId(selectedProject.id);
           persistSelectedProject(selectedProject.id);
           await loadAttachedRepositories(selectedProject.id, headers);
         }
-        if (githubIntegration) await loadGitHubRepositories(headers);
+        if (githubIntegration || appStatus.installed) await loadGitHubRepositories(headers);
       } catch (loadError) {
         setError(loadError instanceof Error ? loadError.message : "Unable to load integration settings.");
       } finally {
@@ -187,6 +204,25 @@ function SettingsPageContent() {
     } catch (connectError) {
       setError(connectError instanceof Error ? connectError.message : "Unable to start GitHub authorization.");
       setConnecting(false);
+    }
+  }
+
+  async function installGitHubApp() {
+    const headers = authHeaders();
+    if (!headers) {
+      setError("Log in or sign up to install the GitHub App.");
+      return;
+    }
+    setInstallingGitHubApp(true);
+    setError(null);
+    try {
+      const response = await fetch(`${apiBaseUrl}/integrations/github-app/installation-url`, { method: "POST", headers });
+      if (!response.ok) throw new Error(await readApiError(response));
+      const { installation_url } = (await response.json()) as { installation_url: string };
+      window.location.assign(installation_url);
+    } catch (installationError) {
+      setError(installationError instanceof Error ? installationError.message : "Unable to start GitHub App installation.");
+      setInstallingGitHubApp(false);
     }
   }
 
@@ -300,24 +336,31 @@ function SettingsPageContent() {
 
   return (
     <>
-      <PageHeading eyebrow="Organization settings" title="Connect source control to your QA project." description="Authorize GitHub at the provider, keep access credentials encrypted on the server, then attach an accessible repository to the project you want QAutoAI to analyze." />
+      <PageHeading eyebrow="Organization settings" title="Connect source control to your QA project." description="Install the QAutoAI GitHub App to grant selected repository access and deliver provider events automatically. The OAuth option remains available for existing manual connections." />
       {error && <div className="mb-4 flex items-start gap-3 rounded-lg border border-red-400/25 bg-red-400/10 p-4 text-sm text-red-100"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}
       {success && <div className="mb-4 flex items-start gap-3 rounded-lg border border-primary/25 bg-primary/10 p-4 text-sm text-primary"><CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />{success}</div>}
       {loading ? <Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading organization settings...</CardContent></Card> : <>
         <div className="grid gap-4 xl:grid-cols-[0.9fr_1.1fr]">
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between"><CardTitle>GitHub</CardTitle><Badge tone={github ? "green" : "neutral"}>{github ? "Connected" : "Not connected"}</Badge></CardHeader>
+            <CardHeader className="flex flex-row items-center justify-between"><CardTitle>GitHub</CardTitle><Badge tone={githubApp?.installed || github ? "green" : "neutral"}>{githubApp?.installed ? "App installed" : github ? "OAuth connected" : "Not connected"}</Badge></CardHeader>
             <CardContent>
-              {github ? <div className="space-y-4"><div className="flex items-center gap-3"><Github className="h-5 w-5 text-primary" /><div><p className="text-sm font-medium">{github.config.account_login ?? "GitHub account"}</p><p className="text-xs text-muted-foreground">Credentials are encrypted and retained only on the QAutoAI API server.</p></div></div><Button variant="secondary" onClick={connectGitHub} disabled={connecting}>{connecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Settings2 className="h-4 w-4" />}Reconnect GitHub</Button></div> : <div><p className="text-sm leading-6 text-muted-foreground">Connect a GitHub account to list repositories that account can access and attach one to a QAutoAI project.</p><Button className="mt-4" onClick={connectGitHub} disabled={connecting}>{connecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Github className="h-4 w-4" />}Connect GitHub</Button></div>}
+              <div className="space-y-4">
+                {githubApp?.installed ? <div className="flex items-center gap-3"><Github className="h-5 w-5 text-primary" /><div><p className="text-sm font-medium">GitHub App installed for {githubApp.account_login ?? "your GitHub account"}</p><p className="text-xs text-muted-foreground">{githubApp.webhook_events_received} verified webhook event{githubApp.webhook_events_received === 1 ? "" : "s"} received{githubApp.latest_webhook_event ? `. Latest: ${githubApp.latest_webhook_event}` : "."}</p></div></div> : <div><p className="text-sm leading-6 text-muted-foreground">Install the QAutoAI GitHub App, choose the repositories it can access, and let GitHub deliver signed events to QAutoAI.</p><Button className="mt-4" onClick={installGitHubApp} disabled={installingGitHubApp || !githubApp?.configured}>{installingGitHubApp ? <Loader2 className="h-4 w-4 animate-spin" /> : <Github className="h-4 w-4" />}{githubApp?.configured ? "Install GitHub App" : "GitHub App unavailable"}</Button>{githubApp && !githubApp.configured && <p className="mt-2 text-xs text-muted-foreground">A QAutoAI administrator must configure the GitHub App server credentials before installation is available.</p>}</div>}
+                {github ? <div className="border-t border-border pt-4"><p className="text-xs text-muted-foreground">OAuth fallback connected as {github.config.account_login ?? "GitHub account"}. Credentials are encrypted on the QAutoAI API server.</p><Button className="mt-3" variant="secondary" onClick={connectGitHub} disabled={connecting}>{connecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Settings2 className="h-4 w-4" />}Reconnect OAuth</Button></div> : <Button variant="secondary" onClick={connectGitHub} disabled={connecting}>{connecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Settings2 className="h-4 w-4" />}Connect with OAuth</Button>}
+              </div>
             </CardContent>
           </Card>
           <Card>
             <CardHeader className="flex flex-row items-center justify-between gap-3"><CardTitle>Repository attachment</CardTitle>{projectId && <Button variant="danger" size="sm" onClick={() => void deleteSelectedProject()} disabled={deletingProject}>{deletingProject ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}{deletingProject ? "Deleting" : "Delete project"}</Button>}</CardHeader>
             <CardContent className="space-y-3">
-              {projects.length === 0 ? <EmptyState title="No project available" description="Create a project from the website scanner or API testing screen before attaching a repository." /> : !github ? <p className="text-sm leading-6 text-muted-foreground">Connect GitHub before selecting a repository.</p> : <><select value={projectId} onChange={(event) => void selectProject(event.target.value)} aria-label="Project" className="h-10 w-full rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><div className="grid gap-3 md:grid-cols-[1fr_auto]"><select value={repositoryName} onChange={(event) => setRepositoryName(event.target.value)} aria-label="GitHub repository" className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{githubRepositories.length === 0 ? <option value="">No accessible repositories</option> : githubRepositories.map((repository) => <option key={repository.id} value={repository.full_name}>{repository.full_name}{repository.private ? " (private)" : ""}</option>)}</select><Button onClick={attachRepository} disabled={attaching || !repositoryName}>{attaching ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitFork className="h-4 w-4" />}Attach repository</Button></div></>}
+              {projects.length === 0 ? <EmptyState title="No project available" description="Create a project from the website scanner or API testing screen before attaching a repository." /> : !github && !githubApp?.installed ? <p className="text-sm leading-6 text-muted-foreground">Install the GitHub App or connect GitHub OAuth before selecting a repository.</p> : <><select value={projectId} onChange={(event) => void selectProject(event.target.value)} aria-label="Project" className="h-10 w-full rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><div className="grid gap-3 md:grid-cols-[1fr_auto]"><select value={repositoryName} onChange={(event) => setRepositoryName(event.target.value)} aria-label="GitHub repository" className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{githubRepositories.length === 0 ? <option value="">No accessible repositories</option> : githubRepositories.map((repository) => <option key={repository.id} value={repository.full_name}>{repository.full_name}{repository.private ? " (private)" : ""}</option>)}</select><Button onClick={attachRepository} disabled={attaching || !repositoryName}>{attaching ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitFork className="h-4 w-4" />}Attach repository</Button></div></>}
             </CardContent>
           </Card>
         </div>
+        <Card className="mt-4">
+          <CardHeader className="flex flex-row items-center justify-between"><CardTitle>GitLab</CardTitle><Badge tone="neutral">Coming soon</Badge></CardHeader>
+          <CardContent><p className="text-sm leading-6 text-muted-foreground">GitLab organization connection and repository selection will be enabled here after the provider rollout is opened to customers.</p></CardContent>
+        </Card>
         <Card className="mt-4"><CardHeader><CardTitle>Attached repositories</CardTitle></CardHeader><CardContent>{!projectId ? <p className="text-sm text-muted-foreground">Select a project to view its repositories.</p> : attachedRepositories.length === 0 ? <p className="text-sm text-muted-foreground">No repository is attached to this project.</p> : <div className="space-y-3">{attachedRepositories.map((repository) => <div key={repository.id} className="flex flex-col justify-between gap-3 rounded-md border border-border bg-white/[0.03] p-3 md:flex-row md:items-center"><div className="min-w-0"><p className="break-all text-sm font-medium">{repository.url}</p><p className="mt-1 text-xs text-muted-foreground">Default branch: {repository.default_branch}</p></div><div className="flex items-center gap-2"><Badge tone="green">{repository.provider}</Badge><Link href="/repository-analysis" className="inline-flex h-8 shrink-0 items-center justify-center gap-2 rounded-md border border-border bg-white/[0.04] px-3 text-xs font-medium text-foreground transition hover:bg-white/[0.08]"><FileSearch className="h-4 w-4" />Analyze</Link><Button variant="danger" size="sm" onClick={() => void detachRepository(repository)} disabled={detachingRepositoryId === repository.id}>{detachingRepositoryId === repository.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}Detach</Button></div></div>)}</div>}</CardContent></Card>
         {/* Repository analysis moved to /repository-analysis.
         <Card className="mt-4">

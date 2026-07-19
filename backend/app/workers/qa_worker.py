@@ -1,0 +1,288 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+from uuid import UUID
+
+from sqlalchemy import select
+
+from app.db.models import AIAnalysis, Execution, Integration, Repository, TestCase, WebhookDelivery
+from app.db.session import SessionLocal
+from app.services.github_app import GitHubAppError, installation_access_token
+from app.services.github_oauth import GitHubOAuthError, create_pull_request_comment, decrypt_credentials, repository_full_name
+from app.services.gitlab_oauth import GitLabOAuthError, create_merge_request_note
+from app.services.repository_analyzer import analyze_repository, generated_test_cases, is_test_path
+from app.services.webhook_queue import dequeue_webhook_delivery
+
+
+def delivery_branch(delivery: WebhookDelivery, repository: Repository) -> str:
+    payload = delivery.payload if isinstance(delivery.payload, dict) else {}
+    if delivery.provider == "github":
+        pull_request = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+        head = pull_request.get("head") if isinstance(pull_request.get("head"), dict) else {}
+        ref = head.get("ref") or payload.get("ref") or repository.default_branch
+        return str(ref).removeprefix("refs/heads/")
+    attributes = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
+    return str(attributes.get("source_branch") or payload.get("ref") or repository.default_branch).removeprefix("refs/heads/")
+
+
+async def access_token(integration: Integration) -> str:
+    if integration.provider == "github_app":
+        installation_id = integration.config.get("installation_id") if isinstance(integration.config, dict) else None
+        if not isinstance(installation_id, str):
+            raise GitHubAppError("GitHub App installation is invalid")
+        return await installation_access_token(installation_id)
+    credentials = decrypt_credentials(integration.encrypted_credentials)
+    return str(credentials["access_token"])
+
+
+async def clone_repository(repository: Repository, provider: str, token: str, branch: str, destination: Path) -> None:
+    user = "x-access-token" if provider == "github" else "oauth2"
+    authorization = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+    host = urlparse(repository.url).hostname
+    if not host:
+        raise RuntimeError("Repository URL is invalid")
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {authorization}",
+        }
+    )
+    process = await asyncio.create_subprocess_exec(
+        "git",
+        "clone",
+        "--depth",
+        "1",
+        "--branch",
+        branch,
+        repository.url,
+        str(destination),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=environment,
+    )
+    _, stderr = await process.communicate()
+    if process.returncode != 0:
+        raise RuntimeError(f"Repository clone failed: {stderr.decode('utf-8', errors='replace')[-500:]}")
+
+
+def local_analysis(repository: Repository, branch: str, root: Path) -> dict:
+    paths: list[str] = []
+    contents: dict[str, str] = {}
+    for file_path in root.rglob("*"):
+        if not file_path.is_file() or ".git" in file_path.parts or "node_modules" in file_path.parts:
+            continue
+        relative = file_path.relative_to(root).as_posix()
+        paths.append(relative)
+        if file_path.suffix in {".py", ".js", ".jsx", ".ts", ".tsx"} and (is_test_path(relative) or "route" in relative.lower() or "router" in relative.lower() or relative.endswith(("app.tsx", "main.tsx", "index.tsx"))):
+            try:
+                contents[relative] = file_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+    return analyze_repository(
+        repository_id=str(repository.id),
+        repository_url=repository.url,
+        full_name=repository.url.removesuffix(".git"),
+        branch=branch,
+        paths=paths,
+        contents=contents,
+        tree_truncated=False,
+        commits=[],
+        pull_requests=[],
+    )
+
+
+def review_reference(delivery: WebhookDelivery) -> tuple[int, int] | None:
+    payload = delivery.payload if isinstance(delivery.payload, dict) else {}
+    if delivery.provider == "github":
+        pull_request = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+        number = payload.get("number")
+        return (0, int(number)) if isinstance(number, int) and pull_request else None
+    attributes = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
+    project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+    iid = attributes.get("iid")
+    project_id = project.get("id")
+    return (int(project_id), int(iid)) if isinstance(project_id, int) and isinstance(iid, int) else None
+
+
+def playwright_counts(report: dict) -> tuple[int, int, int, int]:
+    total = passed = failed = skipped = 0
+
+    def walk(suite: dict) -> None:
+        nonlocal total, passed, failed, skipped
+        for spec in suite.get("specs", []):
+            if not isinstance(spec, dict):
+                continue
+            for test in spec.get("tests", []):
+                if not isinstance(test, dict):
+                    continue
+                results = test.get("results") if isinstance(test.get("results"), list) else []
+                if not results:
+                    skipped += 1
+                    total += 1
+                    continue
+                for result in results:
+                    status = result.get("status") if isinstance(result, dict) else ""
+                    total += 1
+                    if status == "passed":
+                        passed += 1
+                    elif status == "skipped":
+                        skipped += 1
+                    else:
+                        failed += 1
+        for child in suite.get("suites", []):
+            if isinstance(child, dict):
+                walk(child)
+
+    walk(report)
+    return total, passed, failed, skipped
+
+
+async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple[Execution | None, dict]:
+    test_files = [path for path in root.rglob("*") if path.is_file() and ".git" not in path.parts and is_test_path(path.relative_to(root).as_posix())]
+    if not test_files:
+        return None, {"executed": False, "reason": "No Playwright test files detected"}
+    binary = root / "node_modules" / ".bin" / "playwright"
+    if not binary.exists() and (root / "package-lock.json").exists():
+        install = await asyncio.create_subprocess_exec(
+            "npm", "ci", "--ignore-scripts", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        _, install_stderr = await install.communicate()
+        if install.returncode != 0:
+            return None, {"executed": False, "reason": f"npm ci failed: {install_stderr.decode('utf-8', errors='replace')[-500:]}"}
+    if not binary.exists():
+        return None, {"executed": False, "reason": "Repository dependencies are not installed; Playwright was not run"}
+    browser_install = await asyncio.create_subprocess_exec(
+        str(binary), "install", "--with-deps", "chromium", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    _, browser_stderr = await browser_install.communicate()
+    if browser_install.returncode != 0:
+        return None, {"executed": False, "reason": f"Playwright browser installation failed: {browser_stderr.decode('utf-8', errors='replace')[-500:]}"}
+    process = await asyncio.create_subprocess_exec(
+        str(binary), "test", "--reporter=json", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    stdout, stderr = await process.communicate()
+    try:
+        report = json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        report = {}
+    total, passed, failed, skipped = playwright_counts(report if isinstance(report, dict) else {})
+    execution = Execution(
+        project_id=project_id,
+        status="passed" if process.returncode == 0 else "failed",
+        total_tests=total,
+        passed_tests=passed,
+        failed_tests=failed,
+        skipped_tests=skipped,
+        duration_seconds=0,
+        branch=branch,
+        browsers=["playwright"],
+    )
+    return execution, {
+        "executed": True,
+        "status": execution.status,
+        "total_tests": total,
+        "passed_tests": passed,
+        "failed_tests": failed,
+        "stderr": stderr.decode("utf-8", errors="replace")[-1000:] if process.returncode else None,
+    }
+
+
+async def process_delivery(delivery_id: UUID) -> None:
+    async with SessionLocal() as session:
+        delivery_result = await session.execute(select(WebhookDelivery).where(WebhookDelivery.id == delivery_id).with_for_update(skip_locked=True))
+        delivery = delivery_result.scalar_one_or_none()
+        if delivery is None or delivery.status in {"processing", "completed"}:
+            return
+        delivery.status = "processing"
+        await session.commit()
+        if not delivery.repository_id or not delivery.project_id or not delivery.integration_id:
+            delivery.status = "completed"
+            delivery.result = {"reason": "No matching attached repository"}
+            delivery.processed_at = datetime.now(timezone.utc)
+            await session.commit()
+            return
+        repository = (await session.execute(select(Repository).where(Repository.id == delivery.repository_id))).scalar_one()
+        integration = (await session.execute(select(Integration).where(Integration.id == delivery.integration_id))).scalar_one()
+        branch = delivery_branch(delivery, repository)
+        checkout = Path(tempfile.mkdtemp(prefix="qautoai-"))
+        try:
+            token = await access_token(integration)
+            await clone_repository(repository, delivery.provider, token, branch, checkout)
+            output = local_analysis(repository, branch, checkout)
+            analysis = AIAnalysis(project_id=delivery.project_id, kind=f"{delivery.provider}_webhook_analysis", input_ref=str(delivery.id), output=output)
+            session.add(analysis)
+            existing = await session.execute(select(TestCase).where(TestCase.project_id == delivery.project_id))
+            keys = {case.source_trace.get("dedupe_key") for case in existing.scalars().all() if isinstance(case.source_trace, dict)}
+            created = 0
+            for case_payload in generated_test_cases(output):
+                if case_payload["source_trace"]["dedupe_key"] in keys:
+                    continue
+                session.add(TestCase(project_id=delivery.project_id, **case_payload))
+                created += 1
+            execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout)
+            if execution:
+                session.add(execution)
+            await session.commit()
+            execution_summary = (
+                f" Playwright executed {execution_result['total_tests']} tests with {execution_result['failed_tests']} failures."
+                if execution_result["executed"]
+                else f" Playwright was not run: {execution_result['reason']}."
+            )
+            comment = f"QAutoAI re-analyzed `{branch}`. Detected {output['counts']['routes_detected']} routes and {output['counts']['api_endpoints_detected']} API endpoints; created {created} new draft test cases.{execution_summary}"
+            reference = review_reference(delivery)
+            if reference:
+                if delivery.provider == "github":
+                    await create_pull_request_comment(token, repository_full_name(repository.url), reference[1], comment)
+                else:
+                    await create_merge_request_note(token, reference[0], reference[1], comment)
+            delivery.status = "completed"
+            delivery.result = {
+                "branch": branch,
+                "created_test_cases": created,
+                "analysis_id": str(analysis.id),
+                "execution": execution_result,
+                "comment_posted": bool(reference),
+            }
+            delivery.processed_at = datetime.now(timezone.utc)
+            await session.commit()
+        except (GitHubAppError, GitHubOAuthError, GitLabOAuthError, RuntimeError, OSError) as exc:
+            await session.rollback()
+            delivery.status = "failed"
+            delivery.error_message = str(exc)[:4000]
+            delivery.processed_at = datetime.now(timezone.utc)
+            await session.commit()
+        finally:
+            shutil.rmtree(checkout, ignore_errors=True)
+
+
+async def recover_pending_delivery() -> UUID | None:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(WebhookDelivery.id)
+            .where(WebhookDelivery.status.in_(("received", "queued")))
+            .order_by(WebhookDelivery.created_at.asc())
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        return result.scalar_one_or_none()
+
+
+async def main() -> None:
+    while True:
+        delivery_id = await dequeue_webhook_delivery() or await recover_pending_delivery()
+        if delivery_id:
+            await process_delivery(delivery_id)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

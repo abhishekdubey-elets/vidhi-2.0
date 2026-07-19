@@ -136,6 +136,16 @@ class ExecutionRead(ORMModel):
     updated_at: datetime
 
 
+class ScreenshotRead(ORMModel):
+    id: UUID
+    execution_id: UUID
+    storage_url: str
+    diff_score: float | None = None
+    metadata: dict
+    created_at: datetime
+    updated_at: datetime
+
+
 class BugReportCreate(BaseModel):
     execution_id: UUID | None = None
     title: str = Field(min_length=1, max_length=500)
@@ -172,6 +182,19 @@ class AIAnalysisRead(ORMModel):
     output: dict
     created_at: datetime
     updated_at: datetime
+
+
+class AITestGenerationRequest(BaseModel):
+    context: str = Field(min_length=1, max_length=50_000)
+    source_name: str = Field(default="Natural language requirement", min_length=1, max_length=255)
+    framework: str = Field(default="playwright", min_length=1, max_length=80)
+    categories: list[str] = Field(default_factory=lambda: ["functional", "regression", "smoke", "negative", "boundary"])
+
+
+class AITestGenerationResult(BaseModel):
+    input_source: ProjectInputSourceRead
+    analysis: AIAnalysisRead
+    created_test_cases: list[TestCaseRead]
 
 
 class WebsiteScanCreate(BaseModel):
@@ -263,6 +286,25 @@ class IntegrationRead(ORMModel):
 
 class GitHubAuthorizationRead(BaseModel):
     authorization_url: str
+
+
+class GitLabAuthorizationRead(BaseModel):
+    authorization_url: str
+
+
+class GitHubAppInstallationUrlRead(BaseModel):
+    installation_url: str
+
+
+class GitHubAppStatusRead(BaseModel):
+    configured: bool
+    installed: bool
+    installation_id: str | None = None
+    account_login: str | None = None
+    account_type: str | None = None
+    webhook_events_received: int = 0
+    latest_webhook_event: str | None = None
+    latest_webhook_at: datetime | None = None
 
 
 class GitHubRepositoryRead(BaseModel):

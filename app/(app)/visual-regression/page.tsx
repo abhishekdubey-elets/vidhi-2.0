@@ -1,56 +1,20 @@
-import { Eye, ImageOff, Layers3 } from "lucide-react";
+"use client";
+
+import { useEffect, useState } from "react";
+import { AlertTriangle, Loader2 } from "lucide-react";
+import { EmptyState } from "@/components/empty-state";
 import { PageHeading } from "@/components/page-heading";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { apiBaseUrl, getStoredAuthSession, persistSelectedProject, readApiError } from "@/lib/auth-client";
+
+type Project = { id: string; name: string };
+type Screenshot = { id: string; execution_id: string; storage_url: string; diff_score?: number | null; created_at: string };
 
 export default function VisualRegressionPage() {
-  return (
-    <>
-      <PageHeading
-        eyebrow="Visual regression"
-        title="Screenshot diffing that explains what changed."
-        description="Capture baselines, compare current builds, highlight missing buttons, layout breaks, color changes, alignment issues, and font differences."
-        action={<Button><Eye className="h-4 w-4" />Compare build</Button>}
-      />
-      <div className="grid gap-4 lg:grid-cols-3">
-        {["Baseline", "Current", "Difference"].map((title, index) => (
-          <Card key={title}>
-            <CardHeader>
-              <CardTitle>{title}</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className={`min-h-96 rounded-lg border border-border p-4 ${index === 2 ? "bg-red-400/10" : "bg-white"}`}>
-                <div className="rounded-md bg-slate-100 p-4 text-slate-950">
-                  <div className="mb-4 text-lg font-semibold">Your Cart</div>
-                  <div className={`mb-3 h-20 rounded-md ${index === 2 ? "bg-red-300/70" : "bg-slate-200"}`} />
-                  <div className="grid gap-2">
-                    <div className="h-9 rounded-md bg-slate-200" />
-                    <div className={index === 1 ? "h-9 rounded-md bg-emerald-500" : "h-9 rounded-md bg-slate-900"} />
-                  </div>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-      <div className="mt-4 grid gap-4 lg:grid-cols-3">
-        {[
-          ["Missing checkout button", "High", ImageOff],
-          ["Cart total shifted 12px", "Medium", Layers3],
-          ["Primary color changed", "Low", Eye]
-        ].map(([title, severity, Icon]) => (
-          <Card key={title as string}>
-            <CardContent className="p-5">
-              <Icon className="h-5 w-5 text-primary" />
-              <h3 className="mt-4 font-semibold">{title as string}</h3>
-              <Badge tone={severity === "High" ? "red" : severity === "Medium" ? "amber" : "cyan"} className="mt-3">
-                {severity as string}
-              </Badge>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-    </>
-  );
+  const [projects, setProjects] = useState<Project[]>([]); const [projectId, setProjectId] = useState(""); const [screenshots, setScreenshots] = useState<Screenshot[]>([]); const [loading, setLoading] = useState(true); const [error, setError] = useState<string | null>(null);
+  async function load(id: string, headers: Record<string, string>) { const response = await fetch(`${apiBaseUrl}/projects/${id}/screenshots`, { headers }); if (!response.ok) throw new Error(await readApiError(response)); setScreenshots(await response.json() as Screenshot[]); }
+  useEffect(() => { void (async () => { const { accessToken, organizationId } = getStoredAuthSession(); if (!accessToken || !organizationId) { setError("Log in or sign up to view visual artifacts."); setLoading(false); return; } const headers = { accept: "application/json", authorization: `Bearer ${accessToken}`, "x-qautoai-organization-id": organizationId }; try { const response = await fetch(`${apiBaseUrl}/projects`, { headers }); if (!response.ok) throw new Error(await readApiError(response)); const available = await response.json() as Project[]; const selected = available.find((project) => project.id === localStorage.getItem("qautoai.projectId")) ?? available[0]; setProjects(available); if (selected) { setProjectId(selected.id); persistSelectedProject(selected.id); await load(selected.id, headers); } } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to load visual artifacts."); } finally { setLoading(false); } })(); }, []);
+  async function selectProject(id: string) { const { accessToken, organizationId } = getStoredAuthSession(); if (!accessToken || !organizationId) return; const headers = { accept: "application/json", authorization: `Bearer ${accessToken}`, "x-qautoai-organization-id": organizationId }; setProjectId(id); persistSelectedProject(id); try { await load(id, headers); } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to load visual artifacts."); } }
+  return <><PageHeading eyebrow="Visual regression" title="Persisted screenshot artifacts." description="Visual comparison data appears only after an execution worker stores real screenshots and diff scores." />{error && <div className="mb-4 flex items-start gap-3 rounded-lg border border-red-400/25 bg-red-400/10 p-4 text-sm text-red-100"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}{loading ? <Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading visual artifacts...</CardContent></Card> : !projectId ? <EmptyState title="No project selected" description="Create a project before collecting visual artifacts." /> : <><select value={projectId} onChange={(event) => void selectProject(event.target.value)} className="mb-4 h-10 w-full max-w-md rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground">{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>{screenshots.length === 0 ? <EmptyState title="No screenshot artifacts" description="Run an execution that captures screenshots to begin visual comparison." /> : <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{screenshots.map((screenshot) => <Card key={screenshot.id}><CardHeader className="flex flex-row items-center justify-between gap-3"><CardTitle className="text-sm">Execution {screenshot.execution_id.slice(0, 8)}</CardTitle><Badge tone={screenshot.diff_score && screenshot.diff_score > 0 ? "amber" : "green"}>{screenshot.diff_score ?? 0}% diff</Badge></CardHeader><CardContent><img src={screenshot.storage_url} alt="Execution screenshot" className="aspect-video w-full rounded-md border border-border object-contain" /><p className="mt-3 text-xs text-muted-foreground">Captured {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(screenshot.created_at))}</p></CardContent></Card>)}</div>}</>}</>;
 }

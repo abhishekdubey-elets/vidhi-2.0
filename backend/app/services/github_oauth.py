@@ -265,3 +265,17 @@ async def list_open_pull_requests(access_token: str, full_name: str) -> list[dic
     if not isinstance(payload, list):
         raise GitHubOAuthError("GitHub pull requests response was invalid")
     return [pull_request for pull_request in payload if isinstance(pull_request, dict)]
+
+
+async def create_pull_request_comment(access_token: str, full_name: str, pull_request_number: int, body: str) -> None:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.post(
+                f"{GITHUB_API_URL}/repos/{quote(full_name, safe='/')}/issues/{pull_request_number}/comments",
+                headers=github_headers(access_token),
+                json={"body": body},
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub pull request comment could not be posted") from exc
+    if response.is_error:
+        raise GitHubOAuthError("GitHub denied the pull request comment request")

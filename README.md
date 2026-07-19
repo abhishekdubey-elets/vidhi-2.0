@@ -7,7 +7,7 @@ QAutoAI is an AI-powered QA automation SaaS foundation for generating, executing
 - No mock analytics, demo users, placeholder executions, hardcoded bug reports, or static test results are rendered.
 - Application data must come from PostgreSQL through authenticated backend APIs.
 - Empty databases produce empty states.
-- AI generation, website scanning, visual diffing, browser execution workers, and billing-plan rendering remain TODO until real providers/workers are connected and persisted.
+- Visual diffing, browser execution workers, and billing-plan rendering remain TODO until real providers/workers are connected and persisted.
 - Seed data is not executed automatically. No seed script is included.
 
 ## Stack
@@ -71,6 +71,7 @@ Implemented API groups:
 - `GET|POST /projects/{project_id}/executions`
 - `GET|POST /projects/{project_id}/bug-reports`
 - `GET /projects/{project_id}/ai-analysis`
+- `POST /projects/{project_id}/ai/generate-tests`
 - `GET|POST /projects/{project_id}/website-scans`
 - `POST /projects/{project_id}/scanner/website`
 - `GET|POST /projects/{project_id}/workflow-pipelines`
@@ -80,13 +81,12 @@ Implemented API groups:
 - `GET /integrations/github/repositories`
 - `GET|POST /projects/{project_id}/repositories`
 - `POST /projects/{project_id}/repositories/github`
+- `DELETE /projects/{project_id}/repositories/{repository_id}`
 - `GET /projects/{project_id}/repositories/{repository_id}/github/branches`
 - `GET|POST /projects/{project_id}/repositories/{repository_id}/analysis`
 - `GET /projects/{project_id}/github/pull-requests`
 
-Intentionally unimplemented endpoints return `501` with TODO detail:
-
-- `POST /projects/{project_id}/ai/generate-tests`
+AI generation requires `QAUTOAI_OPENAI_API_KEY`; set `QAUTOAI_OPENAI_MODEL` to override the configured model. Generated cases, source metadata, and AI analysis are persisted to PostgreSQL.
 
 ## Frontend
 
@@ -109,25 +109,46 @@ Product routes fetch data from the backend:
 - `/api-testing`
 - `/workflow`
 - `/reports`
+- `/pull-requests`
+- `/repository-analysis`
 - `/settings`
 
 If the backend is down, auth is missing, no project exists, or no rows are present, the UI displays an explicit empty/error state.
 
 ## GitHub Integration
 
-Create a GitHub OAuth App and configure its authorization callback URL as:
+QAutoAI supports an OAuth fallback, but the production SaaS integration is a QAutoAI-owned GitHub App. Create one GitHub App for the QAutoAI deployment, configure its **Setup URL** and **Webhook URL** as:
+
+```text
+https://api.example.com/api/v1/integrations/github-app/setup
+https://api.example.com/api/v1/webhooks/github
+```
+
+Subscribe the App to `push` and `pull_request` events. Grant the App **Metadata: read**, **Contents: read**, and **Pull requests: write** permissions; add **Issues: write** if QAutoAI will create issue comments. Generate a private key and set `QAUTOAI_GITHUB_APP_ID`, `QAUTOAI_GITHUB_APP_SLUG`, `QAUTOAI_GITHUB_APP_PRIVATE_KEY`, `QAUTOAI_GITHUB_APP_WEBHOOK_SECRET`, `QAUTOAI_GITHUB_APP_INSTALL_REDIRECT_URL`, and `QAUTOAI_GITHUB_APP_SETUP_URL`. The redirect and setup URLs must use the deployed public API domain. Do not expose the private key or webhook secret through `NEXT_PUBLIC_` variables.
+
+An organization admin or manager selects **Install GitHub App** from `/settings`, authorizes the App, and chooses the repositories to make available to QAutoAI. GitHub then redirects back to QAutoAI, which records the installation against that organization. The Settings repository selector lists only repositories granted to that installation. GitHub sends signed webhooks to the shared QAutoAI endpoint; QAutoAI validates `X-Hub-Signature-256`, deduplicates each delivery, and persists it before later QA processing.
+
+For existing manual connections, create a GitHub OAuth App and configure its authorization callback URL as:
 
 ```text
 http://localhost:8000/api/v1/integrations/github/callback
 ```
 
-For a deployed environment, use that environment's public API URL instead. Set `QAUTOAI_GITHUB_OAUTH_CLIENT_ID`, `QAUTOAI_GITHUB_OAUTH_CLIENT_SECRET`, `QAUTOAI_GITHUB_OAUTH_CALLBACK_URL`, `QAUTOAI_FRONTEND_APP_URL`, and a unique `QAUTOAI_INTEGRATION_ENCRYPTION_KEY`. Generate the encryption key with:
+Set `QAUTOAI_GITHUB_OAUTH_CLIENT_ID`, `QAUTOAI_GITHUB_OAUTH_CLIENT_SECRET`, `QAUTOAI_GITHUB_OAUTH_CALLBACK_URL`, `QAUTOAI_FRONTEND_APP_URL`, and a unique `QAUTOAI_INTEGRATION_ENCRYPTION_KEY`. Generate the encryption key with:
 
 ```bash
 python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
 ```
 
-Then log in as an organization admin or manager, open `/settings`, select **Connect GitHub**, authorize at GitHub, and attach an accessible repository to a project. OAuth tokens are never returned to the browser and are encrypted before storage. Select **Analyze** for an attached repository, choose a real GitHub branch, and index it to persist source-tree routes, components, API endpoints, existing tests, recent commits, and open pull requests. The analyzer can create deduplicated Playwright draft cases from detected routes and API endpoints. GitHub's OAuth web flow uses the configured callback and signed `state`; repository discovery uses the authenticated-user repositories API. [GitHub OAuth documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) and [repository API documentation](https://docs.github.com/en/rest/repos/repos?apiVersion=latest).
+OAuth tokens are never returned to the browser and are encrypted before storage. Select **Analyze** for an attached repository, choose a real GitHub branch, and index it to persist source-tree routes, components, API endpoints, existing tests, recent commits, and open pull requests. The analyzer can create deduplicated Playwright draft cases from detected routes and API endpoints. [GitHub Apps documentation](https://docs.github.com/en/apps/creating-github-apps), [webhook validation documentation](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries), and [OAuth documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps).
+
+## Continuous QA Worker
+
+Run the `worker` service alongside the API and Redis. Signed GitHub App and GitLab webhook deliveries are persisted before being queued. The worker clones the affected branch into an ephemeral directory, persists a source analysis and deduplicated draft cases, runs a repository's Playwright tests when its lockfile and suite are available, and posts an actual PR or merge-request summary. The worker installs repository dependencies and Chromium on demand, so production deployments should provide enough network egress, disk, memory, and an isolated execution environment for untrusted repository code.
+
+## GitLab Integration
+
+GitLab is currently shown as **Coming soon** in the customer UI while the rollout is gated, but the provider backend is ready for activation. Create a GitLab OAuth application with `read_user` and `api` scopes. Set its redirect URL to `https://api.example.com/api/v1/integrations/gitlab/callback`, then configure `QAUTOAI_GITLAB_BASE_URL`, `QAUTOAI_GITLAB_OAUTH_CLIENT_ID`, `QAUTOAI_GITLAB_OAUTH_CLIENT_SECRET`, `QAUTOAI_GITLAB_OAUTH_CALLBACK_URL`, and `QAUTOAI_GITLAB_WEBHOOK_URL`. When a GitLab repository is attached through the API, QAutoAI creates a project webhook using an organization-specific secret; users do not create webhook tokens themselves.
 
 ## Docker
 

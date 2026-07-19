@@ -1,10 +1,13 @@
 import asyncio
+import json
 import re
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import Principal, get_current_principal, require_roles
@@ -13,6 +16,7 @@ from app.db.models import (
     AIAnalysis,
     BugReport,
     Execution,
+    GitHubAppInstallationAttempt,
     Integration,
     Organization,
     OrganizationMember,
@@ -20,14 +24,18 @@ from app.db.models import (
     ProjectInputSource,
     Repository,
     ReleaseReport,
+    Screenshot,
     TestCase,
     User,
     WebsiteScan,
+    WebhookDelivery,
     WorkflowPipeline,
 )
 from app.db.session import get_session
 from app.models.schemas import (
     AIAnalysisRead,
+    AITestGenerationRequest,
+    AITestGenerationResult,
     AuthResponse,
     BugReportCreate,
     BugReportRead,
@@ -37,9 +45,12 @@ from app.models.schemas import (
     IntegrationCreate,
     IntegrationRead,
     GitHubAuthorizationRead,
+    GitHubAppInstallationUrlRead,
+    GitHubAppStatusRead,
     GitHubBranchRead,
     GitHubPullRequestRead,
     GitHubRepositoryRead,
+    GitLabAuthorizationRead,
     LoginRequest,
     OpenAPIImportRequest,
     OpenAPIImportResult,
@@ -55,6 +66,7 @@ from app.models.schemas import (
     RepositoryRead,
     ReleaseReportCreate,
     ReleaseReportRead,
+    ScreenshotRead,
     SignupRequest,
     TestCaseCreate,
     TestCaseRead,
@@ -83,8 +95,34 @@ from app.services.github_oauth import (
     parse_oauth_state,
     repository_full_name,
 )
+from app.services.github_app import (
+    GITHUB_APP_INSTALL_COOKIE,
+    GitHubAppError,
+    app_installation_page_url,
+    get_installation as get_github_app_installation,
+    github_app_is_configured,
+    installation_access_token,
+    installation_redirect_url,
+    list_installation_repositories,
+    parse_installation_state,
+    verify_webhook_signature,
+)
+from app.services.gitlab_oauth import (
+    GitLabOAuthError,
+    authorization_url as gitlab_authorization_url,
+    create_project_hook,
+    create_webhook_secret as create_gitlab_webhook_secret,
+    exchange_code as exchange_gitlab_code,
+    get_authenticated_user as get_gitlab_authenticated_user,
+    get_repository as get_gitlab_repository,
+    list_repositories as list_gitlab_repositories,
+    parse_oauth_state as parse_gitlab_oauth_state,
+    verify_webhook_token as verify_gitlab_webhook_token,
+)
 from app.core.config import get_settings
 from app.services.repository_analyzer import analyze_repository, api_route_from_path, extension, generated_test_cases, is_test_path
+from app.services.ai_generator import AIGenerationError, generate_test_cases as ai_generate_test_cases, normalized_categories
+from app.services.webhook_queue import enqueue_webhook_delivery
 
 router = APIRouter()
 SLUG_SEPARATOR_PATTERN = re.compile(r"[^a-z0-9]+")
@@ -131,16 +169,56 @@ async def ensure_project(session: AsyncSession, project_id: UUID, organization_i
 
 async def github_integration(session: AsyncSession, organization_id: UUID) -> Integration:
     result = await session.execute(
+        select(Integration)
+        .where(
+            Integration.organization_id == organization_id,
+            Integration.provider.in_(("github_app", "github")),
+            Integration.enabled.is_(True),
+        )
+        .order_by(case((Integration.provider == "github_app", 0), else_=1))
+    )
+    integration = result.scalars().first()
+    if integration is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="GitHub is not connected for this organization")
+    return integration
+
+
+async def github_access_token(integration: Integration) -> str:
+    if integration.provider == "github":
+        return str(decrypt_credentials(integration.encrypted_credentials)["access_token"])
+    installation_id = integration.config.get("installation_id") if isinstance(integration.config, dict) else None
+    if integration.provider != "github_app" or not isinstance(installation_id, str) or not installation_id:
+        raise GitHubAppError("GitHub App installation credentials are invalid")
+    return await installation_access_token(installation_id)
+
+
+async def gitlab_integration(session: AsyncSession, organization_id: UUID) -> Integration:
+    result = await session.execute(
         select(Integration).where(
             Integration.organization_id == organization_id,
-            Integration.provider == "github",
+            Integration.provider == "gitlab",
             Integration.enabled.is_(True),
         )
     )
     integration = result.scalar_one_or_none()
     if integration is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="GitHub is not connected for this organization")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="GitLab is not connected for this organization")
     return integration
+
+
+def gitlab_repository_read(repository: dict) -> GitHubRepositoryRead:
+    try:
+        visibility = str(repository.get("visibility") or "")
+        return GitHubRepositoryRead(
+            id=int(repository["id"]),
+            full_name=str(repository["path_with_namespace"]),
+            html_url=str(repository["web_url"]),
+            clone_url=str(repository["http_url_to_repo"]),
+            default_branch=str(repository.get("default_branch") or "main"),
+            private=visibility == "private",
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="GitLab returned an invalid project") from exc
 
 
 def github_repository_read(repository: dict) -> GitHubRepositoryRead:
@@ -181,10 +259,14 @@ def github_pull_request_read(repository: Repository, pull_request: dict) -> GitH
 
 
 def github_callback_redirect(result: str, message: str | None = None) -> RedirectResponse:
+    return integration_callback_redirect("github", result, message)
+
+
+def integration_callback_redirect(provider: str, result: str, message: str | None = None) -> RedirectResponse:
     from urllib.parse import urlencode
 
     base_url = get_settings().frontend_app_url.rstrip("/")
-    query = {"github": result}
+    query = {provider: result}
     if message:
         query["message"] = message[:300]
     return RedirectResponse(f"{base_url}/settings?{urlencode(query)}", status_code=status.HTTP_303_SEE_OTHER)
@@ -371,11 +453,11 @@ async def list_project_github_pull_requests(
     if not repositories:
         return []
     try:
-        credentials = decrypt_credentials(integration.encrypted_credentials)
+        access_token = await github_access_token(integration)
         pull_request_groups = await asyncio.gather(
-            *(list_open_pull_requests(credentials["access_token"], repository_full_name(repository.url)) for repository in repositories)
+            *(list_open_pull_requests(access_token, repository_full_name(repository.url)) for repository in repositories)
         )
-    except GitHubOAuthError as exc:
+    except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     pull_requests = [
@@ -398,9 +480,8 @@ async def attach_github_repository(
     await ensure_project(session, project_id, principal.organization_id)
     integration = await github_integration(session, principal.organization_id)
     try:
-        credentials = decrypt_credentials(integration.encrypted_credentials)
-        remote_repository = await get_repository(credentials["access_token"], payload.full_name)
-    except GitHubOAuthError as exc:
+        remote_repository = await get_repository(await github_access_token(integration), payload.full_name)
+    except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     repository_url = str(remote_repository["clone_url"])
@@ -427,6 +508,61 @@ async def attach_github_repository(
             "default_branch": remote_repository.get("default_branch"),
             "private": bool(remote_repository.get("private")),
         },
+    )
+    session.add_all([repository, source])
+    await session.commit()
+    await session.refresh(repository)
+    return RepositoryRead.model_validate(repository)
+
+
+@router.post("/projects/{project_id}/repositories/gitlab", response_model=RepositoryRead, status_code=status.HTTP_201_CREATED)
+async def attach_gitlab_repository(
+    project_id: UUID,
+    payload: RepositoryCreate,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> RepositoryRead:
+    if payload.provider.lower() != "gitlab":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="This endpoint only supports GitLab repositories")
+    await ensure_project(session, project_id, principal.organization_id)
+    integration = await gitlab_integration(session, principal.organization_id)
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        access_token = str(credentials["access_token"])
+        webhook_secret = credentials.get("webhook_secret")
+        if not isinstance(webhook_secret, str) or not webhook_secret:
+            raise GitLabOAuthError("GitLab webhook credentials are invalid")
+        remote_repository = await get_gitlab_repository(access_token, payload.full_name)
+    except (GitHubOAuthError, GitLabOAuthError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    repository_url = str(remote_repository["http_url_to_repo"])
+    existing = await session.execute(
+        select(Repository).where(Repository.project_id == project_id, Repository.provider == "gitlab", Repository.url == repository_url)
+    )
+    if existing.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This GitLab repository is already attached to the project")
+    webhook_url = get_settings().gitlab_webhook_url
+    if not webhook_url:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="GitLab webhook URL is not configured on this server")
+    try:
+        hook = await create_project_hook(access_token, int(remote_repository["id"]), webhook_url, webhook_secret)
+    except GitLabOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    repository = Repository(
+        project_id=project_id,
+        provider="gitlab",
+        url=repository_url,
+        default_branch=str(remote_repository.get("default_branch") or "main"),
+    )
+    source = ProjectInputSource(
+        project_id=project_id,
+        source_type="gitlab",
+        name=str(remote_repository.get("path_with_namespace") or payload.full_name),
+        uri=str(remote_repository.get("web_url") or ""),
+        status="completed",
+        metadata_json={"repository_id": remote_repository.get("id"), "default_branch": remote_repository.get("default_branch"), "webhook_id": hook.get("id")},
     )
     session.add_all([repository, source])
     await session.commit()
@@ -461,10 +597,9 @@ async def github_repository_branches(
     repository = await ensure_repository(session, project_id, repository_id)
     integration = await github_integration(session, principal.organization_id)
     try:
-        credentials = decrypt_credentials(integration.encrypted_credentials)
-        branches = await list_github_branches(credentials["access_token"], repository_full_name(repository.url))
+        branches = await list_github_branches(await github_access_token(integration), repository_full_name(repository.url))
         return [GitHubBranchRead(name=branch["name"], protected=bool(branch.get("protected"))) for branch in branches]
-    except GitHubOAuthError as exc:
+    except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
@@ -508,8 +643,7 @@ async def analyze_github_repository(
     integration = await github_integration(session, principal.organization_id)
     branch = payload.branch or repository.default_branch
     try:
-        credentials = decrypt_credentials(integration.encrypted_credentials)
-        access_token = credentials["access_token"]
+        access_token = await github_access_token(integration)
         full_name = repository_full_name(repository.url)
         tree_result, commits, pull_requests = await asyncio.gather(
             get_repository_tree(access_token, full_name, branch),
@@ -537,7 +671,7 @@ async def analyze_github_repository(
             commits=commits,
             pull_requests=pull_requests,
         )
-    except GitHubOAuthError as exc:
+    except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     analysis = AIAnalysis(
@@ -759,6 +893,22 @@ async def list_executions(
     return [ExecutionRead.model_validate(row) for row in result.scalars().all()]
 
 
+@router.get("/projects/{project_id}/screenshots", response_model=list[ScreenshotRead])
+async def list_project_screenshots(
+    project_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[ScreenshotRead]:
+    await ensure_project(session, project_id, principal.organization_id)
+    result = await session.execute(
+        select(Screenshot)
+        .join(Execution, Execution.id == Screenshot.execution_id)
+        .where(Execution.project_id == project_id)
+        .order_by(Screenshot.created_at.desc())
+    )
+    return [ScreenshotRead.model_validate(row) for row in result.scalars().all()]
+
+
 @router.post("/projects/{project_id}/executions", response_model=ExecutionRead, status_code=status.HTTP_201_CREATED)
 async def create_execution(
     project_id: UUID,
@@ -811,10 +961,57 @@ async def list_ai_analysis(
     return [AIAnalysisRead.model_validate(row) for row in result.scalars().all()]
 
 
-@router.post("/projects/{project_id}/ai/generate-tests", status_code=status.HTTP_501_NOT_IMPLEMENTED)
-async def generate_tests(project_id: UUID, principal: Principal = Depends(get_current_principal), session: AsyncSession = Depends(get_session)):
+@router.post("/projects/{project_id}/ai/generate-tests", response_model=AITestGenerationResult, status_code=status.HTTP_201_CREATED)
+async def generate_tests(
+    project_id: UUID,
+    payload: AITestGenerationRequest,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> AITestGenerationResult:
     await ensure_project(session, project_id, principal.organization_id)
-    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="TODO: connect approved LLM provider and persist generated test cases")
+    categories = normalized_categories(payload.categories)
+    source = ProjectInputSource(
+        project_id=project_id,
+        source_type="natural_language",
+        name=payload.source_name.strip(),
+        status="processing",
+        metadata_json={"framework": payload.framework.strip(), "categories": categories},
+    )
+    session.add(source)
+    await session.flush()
+    try:
+        summary, test_case_payloads = await ai_generate_test_cases(payload.context, payload.framework.strip(), categories)
+    except AIGenerationError as exc:
+        source.status = "failed"
+        source.error_message = str(exc)
+        await session.commit()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    test_cases = []
+    for test_case_payload in test_case_payloads:
+        test_case_payload["source_trace"]["input_source_id"] = str(source.id)
+        test_case = TestCase(project_id=project_id, **test_case_payload)
+        session.add(test_case)
+        test_cases.append(test_case)
+    source.status = "completed"
+    source.metadata_json = {**source.metadata_json, "test_case_count": len(test_cases)}
+    analysis = AIAnalysis(
+        project_id=project_id,
+        kind="ai_test_generation",
+        input_ref=str(source.id),
+        output={"summary": summary, "categories": categories, "framework": payload.framework.strip(), "test_case_count": len(test_cases)},
+    )
+    session.add(analysis)
+    await session.commit()
+    await session.refresh(source)
+    await session.refresh(analysis)
+    for test_case in test_cases:
+        await session.refresh(test_case)
+    return AITestGenerationResult(
+        input_source=ProjectInputSourceRead.model_validate(source),
+        analysis=AIAnalysisRead.model_validate(analysis),
+        created_test_cases=[TestCaseRead.model_validate(test_case) for test_case in test_cases],
+    )
 
 
 @router.post("/projects/{project_id}/scanner/website", response_model=WebsiteScanRead, status_code=status.HTTP_201_CREATED)
@@ -933,6 +1130,384 @@ async def authorize_github(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
+@router.get("/integrations/gitlab/authorize", response_model=GitLabAuthorizationRead)
+async def authorize_gitlab(
+    principal: Principal = Depends(require_roles("admin", "manager")),
+) -> GitLabAuthorizationRead:
+    try:
+        return GitLabAuthorizationRead(authorization_url=gitlab_authorization_url(principal.user.id, principal.organization_id))
+    except GitLabOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+@router.get("/integrations/gitlab/callback", include_in_schema=False)
+async def gitlab_callback(
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    error_description: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> RedirectResponse:
+    if error:
+        return integration_callback_redirect("gitlab", "error", error_description or error)
+    if not code or not state:
+        return integration_callback_redirect("gitlab", "error", "GitLab did not return an authorization code")
+    try:
+        user_id, organization_id = parse_gitlab_oauth_state(state)
+        membership_result = await session.execute(
+            select(OrganizationMember).where(
+                OrganizationMember.user_id == user_id,
+                OrganizationMember.organization_id == organization_id,
+                OrganizationMember.role.in_(("admin", "manager")),
+            )
+        )
+        if membership_result.scalar_one_or_none() is None:
+            return integration_callback_redirect("gitlab", "error", "You no longer have permission to connect GitLab")
+        token_payload = await exchange_gitlab_code(code)
+        account = await get_gitlab_authenticated_user(str(token_payload["access_token"]))
+        credentials = encrypt_credentials(
+            {
+                "access_token": token_payload["access_token"],
+                "token_type": token_payload.get("token_type"),
+                "refresh_token": token_payload.get("refresh_token"),
+                "webhook_secret": create_gitlab_webhook_secret(),
+            }
+        )
+        config = {"account_id": account.get("id"), "account_login": account.get("username"), "avatar_url": account.get("avatar_url")}
+        integration_result = await session.execute(
+            select(Integration).where(Integration.organization_id == organization_id, Integration.provider == "gitlab")
+        )
+        integration = integration_result.scalar_one_or_none()
+        if integration is None:
+            session.add(Integration(organization_id=organization_id, provider="gitlab", config=config, encrypted_credentials=credentials, enabled=True))
+        else:
+            integration.config = config
+            integration.encrypted_credentials = credentials
+            integration.enabled = True
+        await session.commit()
+    except (GitLabOAuthError, GitHubOAuthError) as exc:
+        await session.rollback()
+        return integration_callback_redirect("gitlab", "error", str(exc))
+    except Exception:
+        await session.rollback()
+        return integration_callback_redirect("gitlab", "error", "GitLab could not be connected. Please try again.")
+    return integration_callback_redirect("gitlab", "connected")
+
+
+@router.get("/integrations/gitlab/repositories", response_model=list[GitHubRepositoryRead])
+async def gitlab_repositories(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[GitHubRepositoryRead]:
+    integration = await gitlab_integration(session, principal.organization_id)
+    try:
+        credentials = decrypt_credentials(integration.encrypted_credentials)
+        repositories = await list_gitlab_repositories(str(credentials["access_token"]))
+        return [gitlab_repository_read(repository) for repository in repositories]
+    except (GitLabOAuthError, GitHubOAuthError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post("/webhooks/gitlab", status_code=status.HTTP_202_ACCEPTED)
+async def receive_gitlab_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, bool]:
+    raw_payload = await request.body()
+    if len(raw_payload) > 1_000_000:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Webhook payload is too large")
+    try:
+        payload = json.loads(raw_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GitLab webhook payload is invalid") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GitLab webhook payload must be an object")
+    received_token = request.headers.get("x-gitlab-token")
+    integrations_result = await session.execute(select(Integration).where(Integration.provider == "gitlab", Integration.enabled.is_(True)))
+    integration: Integration | None = None
+    for candidate in integrations_result.scalars().all():
+        try:
+            webhook_secret = decrypt_credentials(candidate.encrypted_credentials).get("webhook_secret")
+        except GitHubOAuthError:
+            continue
+        if verify_gitlab_webhook_token(webhook_secret if isinstance(webhook_secret, str) else None, received_token):
+            integration = candidate
+            break
+    if integration is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="GitLab webhook token is invalid")
+    event_type = request.headers.get("x-gitlab-event") or "unknown"
+    delivery_id = request.headers.get("x-gitlab-event-uuid")
+    if not delivery_id:
+        import hashlib
+
+        delivery_id = hashlib.sha256(raw_payload).hexdigest()
+    project_data = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+    clone_url = project_data.get("git_http_url")
+    repository: Repository | None = None
+    project: Project | None = None
+    if isinstance(clone_url, str):
+        repository_result = await session.execute(
+            select(Repository, Project)
+            .join(Project, Project.id == Repository.project_id)
+            .where(Repository.provider == "gitlab", Repository.url == clone_url, Project.organization_id == integration.organization_id)
+        )
+        row = repository_result.first()
+        if row:
+            repository, project = row
+    delivery = WebhookDelivery(
+        organization_id=integration.organization_id,
+        integration_id=integration.id,
+        project_id=project.id if project else None,
+        repository_id=repository.id if repository else None,
+        provider="gitlab",
+        delivery_id=delivery_id,
+        event_type=event_type,
+        action=str(payload.get("object_attributes", {}).get("action")) if isinstance(payload.get("object_attributes"), dict) and payload.get("object_attributes", {}).get("action") is not None else None,
+        status="received",
+        payload=payload,
+    )
+    session.add(delivery)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        return {"accepted": True, "duplicate": True}
+    try:
+        if await enqueue_webhook_delivery(delivery.id):
+            delivery.status = "queued"
+            await session.commit()
+    except Exception:
+        await session.rollback()
+    return {"accepted": True, "duplicate": False}
+
+
+@router.get("/integrations/github-app/status", response_model=GitHubAppStatusRead)
+async def github_app_status(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> GitHubAppStatusRead:
+    integration_result = await session.execute(
+        select(Integration).where(
+            Integration.organization_id == principal.organization_id,
+            Integration.provider == "github_app",
+            Integration.enabled.is_(True),
+        )
+    )
+    integration = integration_result.scalar_one_or_none()
+    event_count_result = await session.execute(
+        select(func.count(WebhookDelivery.id)).where(
+            WebhookDelivery.organization_id == principal.organization_id,
+            WebhookDelivery.provider == "github",
+        )
+    )
+    latest_event_result = await session.execute(
+        select(WebhookDelivery)
+        .where(
+            WebhookDelivery.organization_id == principal.organization_id,
+            WebhookDelivery.provider == "github",
+        )
+        .order_by(WebhookDelivery.created_at.desc())
+        .limit(1)
+    )
+    latest_event = latest_event_result.scalar_one_or_none()
+    config = integration.config if integration and isinstance(integration.config, dict) else {}
+    return GitHubAppStatusRead(
+        configured=github_app_is_configured(),
+        installed=integration is not None,
+        installation_id=str(config["installation_id"]) if config.get("installation_id") else None,
+        account_login=str(config["account_login"]) if config.get("account_login") else None,
+        account_type=str(config["account_type"]) if config.get("account_type") else None,
+        webhook_events_received=int(event_count_result.scalar_one() or 0),
+        latest_webhook_event=latest_event.event_type if latest_event else None,
+        latest_webhook_at=latest_event.created_at if latest_event else None,
+    )
+
+
+@router.post("/integrations/github-app/installation-url", response_model=GitHubAppInstallationUrlRead)
+async def create_github_app_installation_url(
+    principal: Principal = Depends(require_roles("admin", "manager")),
+    session: AsyncSession = Depends(get_session),
+) -> GitHubAppInstallationUrlRead:
+    if not github_app_is_configured():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="GitHub App is not configured on this server")
+    attempt = GitHubAppInstallationAttempt(
+        organization_id=principal.organization_id,
+        user_id=principal.user.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    )
+    session.add(attempt)
+    await session.commit()
+    await session.refresh(attempt)
+    try:
+        return GitHubAppInstallationUrlRead(installation_url=installation_redirect_url(attempt.id))
+    except GitHubAppError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+@router.get("/integrations/github-app/install", include_in_schema=False)
+async def github_app_install(
+    state: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> RedirectResponse:
+    if not state:
+        return github_callback_redirect("error", "GitHub App installation request is missing")
+    try:
+        attempt_id = parse_installation_state(state)
+        attempt_result = await session.execute(select(GitHubAppInstallationAttempt).where(GitHubAppInstallationAttempt.id == attempt_id))
+        attempt = attempt_result.scalar_one_or_none()
+        if attempt is None or attempt.completed_at is not None or attempt.expires_at <= datetime.now(timezone.utc):
+            return github_callback_redirect("error", "GitHub App installation request is invalid or expired")
+        response = RedirectResponse(app_installation_page_url(), status_code=status.HTTP_303_SEE_OTHER)
+        response.set_cookie(
+            GITHUB_APP_INSTALL_COOKIE,
+            state,
+            max_age=600,
+            httponly=True,
+            secure=get_settings().environment == "production",
+            samesite="lax",
+            path="/",
+        )
+        return response
+    except GitHubAppError as exc:
+        return github_callback_redirect("error", str(exc))
+
+
+@router.get("/integrations/github-app/setup", include_in_schema=False)
+async def github_app_setup(
+    request: Request,
+    installation_id: str | None = Query(default=None),
+    setup_action: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> RedirectResponse:
+    state = request.cookies.get(GITHUB_APP_INSTALL_COOKIE)
+    if not state or not installation_id or setup_action not in {"install", "update"}:
+        return github_callback_redirect("error", "GitHub App setup could not be verified")
+    try:
+        attempt_id = parse_installation_state(state)
+        attempt_result = await session.execute(select(GitHubAppInstallationAttempt).where(GitHubAppInstallationAttempt.id == attempt_id))
+        attempt = attempt_result.scalar_one_or_none()
+        if attempt is None or attempt.completed_at is not None or attempt.expires_at <= datetime.now(timezone.utc):
+            return github_callback_redirect("error", "GitHub App installation request is invalid or expired")
+        membership_result = await session.execute(
+            select(OrganizationMember).where(
+                OrganizationMember.user_id == attempt.user_id,
+                OrganizationMember.organization_id == attempt.organization_id,
+                OrganizationMember.role.in_(("admin", "manager")),
+            )
+        )
+        if membership_result.scalar_one_or_none() is None:
+            return github_callback_redirect("error", "You no longer have permission to install GitHub App")
+        installation = await get_github_app_installation(installation_id)
+        account = installation.get("account") if isinstance(installation.get("account"), dict) else {}
+        config = {
+            "installation_id": str(installation["id"]),
+            "account_id": account.get("id"),
+            "account_login": account.get("login"),
+            "account_type": account.get("type"),
+            "repository_selection": installation.get("repository_selection"),
+            "app_slug": get_settings().github_app_slug,
+        }
+        integration_result = await session.execute(
+            select(Integration).where(
+                Integration.organization_id == attempt.organization_id,
+                Integration.provider == "github_app",
+            )
+        )
+        integration = integration_result.scalar_one_or_none()
+        if integration is None:
+            session.add(Integration(organization_id=attempt.organization_id, provider="github_app", config=config, enabled=True))
+        else:
+            integration.config = config
+            integration.enabled = True
+        attempt.completed_at = datetime.now(timezone.utc)
+        await session.commit()
+    except GitHubAppError as exc:
+        await session.rollback()
+        return github_callback_redirect("error", str(exc))
+    except Exception:
+        await session.rollback()
+        return github_callback_redirect("error", "GitHub App could not be connected. Please try again.")
+    response = github_callback_redirect("app-connected")
+    response.delete_cookie(GITHUB_APP_INSTALL_COOKIE, path="/")
+    return response
+
+
+@router.post("/webhooks/github", status_code=status.HTTP_202_ACCEPTED)
+async def receive_github_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, bool]:
+    raw_payload = await request.body()
+    if len(raw_payload) > 1_000_000:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Webhook payload is too large")
+    if not verify_webhook_signature(raw_payload, request.headers.get("x-hub-signature-256")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="GitHub webhook signature is invalid")
+    delivery_id = request.headers.get("x-github-delivery")
+    event_type = request.headers.get("x-github-event")
+    if not delivery_id or not event_type:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GitHub webhook headers are incomplete")
+    try:
+        payload = json.loads(raw_payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GitHub webhook payload is invalid") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GitHub webhook payload must be an object")
+    installation = payload.get("installation") if isinstance(payload.get("installation"), dict) else {}
+    installation_id = str(installation["id"]) if installation.get("id") is not None else None
+    integration: Integration | None = None
+    if installation_id:
+        integrations_result = await session.execute(
+            select(Integration).where(Integration.provider == "github_app", Integration.enabled.is_(True))
+        )
+        integration = next(
+            (
+                candidate
+                for candidate in integrations_result.scalars().all()
+                if isinstance(candidate.config, dict) and str(candidate.config.get("installation_id")) == installation_id
+            ),
+            None,
+        )
+    repository_data = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
+    clone_url = repository_data.get("clone_url")
+    repository: Repository | None = None
+    project: Project | None = None
+    if integration and isinstance(clone_url, str):
+        repository_result = await session.execute(
+            select(Repository, Project)
+            .join(Project, Project.id == Repository.project_id)
+            .where(Repository.provider == "github", Repository.url == clone_url, Project.organization_id == integration.organization_id)
+        )
+        row = repository_result.first()
+        if row:
+            repository, project = row
+    delivery = WebhookDelivery(
+        organization_id=integration.organization_id if integration else None,
+        integration_id=integration.id if integration else None,
+        project_id=project.id if project else None,
+        repository_id=repository.id if repository else None,
+        provider="github",
+        delivery_id=delivery_id,
+        event_type=event_type,
+        action=str(payload["action"]) if payload.get("action") is not None else None,
+        installation_id=installation_id,
+        status="received",
+        payload=payload,
+    )
+    session.add(delivery)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        return {"accepted": True, "duplicate": True}
+    try:
+        if await enqueue_webhook_delivery(delivery.id):
+            delivery.status = "queued"
+            await session.commit()
+    except Exception:
+        await session.rollback()
+    return {"accepted": True, "duplicate": False}
+
+
 @router.get("/integrations/github/callback", include_in_schema=False)
 async def github_callback(
     code: str | None = Query(default=None),
@@ -1007,10 +1582,15 @@ async def github_repositories(
 ) -> list[GitHubRepositoryRead]:
     integration = await github_integration(session, principal.organization_id)
     try:
-        credentials = decrypt_credentials(integration.encrypted_credentials)
-        repositories = await list_github_repositories(credentials["access_token"])
+        if integration.provider == "github_app":
+            installation_id = integration.config.get("installation_id") if isinstance(integration.config, dict) else None
+            if not isinstance(installation_id, str) or not installation_id:
+                raise GitHubAppError("GitHub App installation credentials are invalid")
+            repositories = await list_installation_repositories(installation_id)
+        else:
+            repositories = await list_github_repositories(await github_access_token(integration))
         return [github_repository_read(repository) for repository in repositories]
-    except GitHubOAuthError as exc:
+    except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 

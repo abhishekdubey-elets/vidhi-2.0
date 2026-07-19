@@ -1,92 +1,109 @@
-import { Download, Play, RotateCcw, Video } from "lucide-react";
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, Clock3, GitBranch, Loader2 } from "lucide-react";
+import { EmptyState } from "@/components/empty-state";
 import { PageHeading } from "@/components/page-heading";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
+import { apiBaseUrl, getStoredAuthSession, persistSelectedProject, readApiError } from "@/lib/auth-client";
 
-const steps = [
-  ["Open login page", "passed", "1.2s"],
-  ["Enter credentials", "passed", "2.4s"],
-  ["Multi-factor auth", "passed", "4.1s"],
-  ["Load dashboard", "passed", "1.1s"],
-  ["Add item to cart", "passed", "1.3s"],
-  ["Update quantity", "failed", "0.8s"],
-  ["Apply coupon", "queued", "-"]
-];
+type Project = { id: string; name: string };
+type Execution = {
+  id: string;
+  status: string;
+  total_tests: number;
+  passed_tests: number;
+  failed_tests: number;
+  skipped_tests: number;
+  duration_seconds: number;
+  branch?: string | null;
+  commit_sha?: string | null;
+  browsers: string[];
+  created_at: string;
+};
+
+function tone(status: string): "green" | "cyan" | "amber" | "red" | "neutral" {
+  if (["passed", "completed", "success"].includes(status.toLowerCase())) return "green";
+  if (["failed", "error"].includes(status.toLowerCase())) return "red";
+  if (["running", "processing"].includes(status.toLowerCase())) return "cyan";
+  if (["queued", "pending"].includes(status.toLowerCase())) return "amber";
+  return "neutral";
+}
+
+function duration(seconds: number) {
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
 
 export default function ExecutionsPage() {
-  return (
-    <>
-      <PageHeading
-        eyebrow="AI test executor"
-        title="Parallel browser and API execution with replay."
-        description="Launch Chrome, Firefox, Safari, and Edge, fill forms, upload and download files, authenticate sessions, and run responsive suites at scale."
-        action={<Button><Play className="h-4 w-4" />Run suite</Button>}
-      />
-      <div className="grid gap-4 xl:grid-cols-[0.9fr_1.1fr]">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle>Run #2417</CardTitle>
-            <Badge tone="red">1 failure</Badge>
-          </CardHeader>
-          <CardContent>
-            <div className="mb-5 grid grid-cols-3 gap-3 text-center">
-              {[
-                ["312", "Total"],
-                ["298", "Passed"],
-                ["8", "Failed"]
-              ].map(([value, label]) => (
-                <div key={label} className="rounded-lg border border-border bg-white/[0.03] p-3">
-                  <div className="text-2xl font-semibold">{value}</div>
-                  <div className="text-xs text-muted-foreground">{label}</div>
-                </div>
-              ))}
-            </div>
-            <div className="space-y-3">
-              {steps.map(([label, status, duration]) => (
-                <div key={label} className="flex items-center justify-between rounded-lg border border-border bg-white/[0.03] p-3 text-sm">
-                  <span>{label}</span>
-                  <span className="flex items-center gap-3 text-muted-foreground">
-                    <Badge tone={status === "failed" ? "red" : status === "queued" ? "amber" : "green"}>{status}</Badge>
-                    {duration}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle>Session replay</CardTitle>
-            <div className="flex gap-2">
-              <Button variant="secondary" size="sm"><Video className="h-4 w-4" />Video</Button>
-              <Button variant="secondary" size="sm"><Download className="h-4 w-4" />Artifacts</Button>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="grid min-h-96 place-items-center rounded-lg border border-border bg-[#050908]">
-              <div className="w-[82%] rounded-lg border border-border bg-white text-slate-950">
-                <div className="border-b border-slate-200 px-4 py-3 text-sm font-medium">Your Cart</div>
-                <div className="p-5">
-                  <div className="flex items-center justify-between rounded-md bg-slate-100 p-4">
-                    <span>AeroStride X1</span>
-                    <span>$258.00</span>
-                  </div>
-                  <div className="mt-4 flex gap-2">
-                    <div className="h-10 flex-1 rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-500">QA20</div>
-                    <div className="h-10 rounded-md bg-slate-900 px-4 py-2 text-sm text-white">Apply</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div className="mt-4 flex items-center gap-3">
-              <Progress value={68} className="flex-1" indicatorClassName="bg-red-400" />
-              <Button variant="ghost" size="icon" aria-label="Replay"><RotateCcw className="h-4 w-4" /></Button>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    </>
-  );
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState("");
+  const [executions, setExecutions] = useState<Execution[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const headers = useCallback(() => {
+    const { accessToken, organizationId } = getStoredAuthSession();
+    return accessToken && organizationId ? { accept: "application/json", authorization: `Bearer ${accessToken}`, "x-qautoai-organization-id": organizationId } : null;
+  }, []);
+
+  const loadExecutions = useCallback(async (id: string, requestHeaders: Record<string, string>) => {
+    const response = await fetch(`${apiBaseUrl}/projects/${id}/executions`, { headers: requestHeaders });
+    if (!response.ok) throw new Error(await readApiError(response));
+    setExecutions((await response.json()) as Execution[]);
+  }, []);
+
+  useEffect(() => {
+    async function load() {
+      const requestHeaders = headers();
+      if (!requestHeaders) {
+        setError("Log in or sign up to view execution history.");
+        setLoading(false);
+        return;
+      }
+      try {
+        const response = await fetch(`${apiBaseUrl}/projects`, { headers: requestHeaders });
+        if (!response.ok) throw new Error(await readApiError(response));
+        const availableProjects = (await response.json()) as Project[];
+        const selected = availableProjects.find((project) => project.id === localStorage.getItem("qautoai.projectId")) ?? availableProjects[0];
+        setProjects(availableProjects);
+        if (!selected) return;
+        setProjectId(selected.id);
+        persistSelectedProject(selected.id);
+        await loadExecutions(selected.id, requestHeaders);
+      } catch (loadError) {
+        setError(loadError instanceof Error ? loadError.message : "Unable to load execution history.");
+      } finally {
+        setLoading(false);
+      }
+    }
+    void load();
+  }, [headers, loadExecutions]);
+
+  async function selectProject(nextProjectId: string) {
+    const requestHeaders = headers();
+    if (!requestHeaders) return;
+    setProjectId(nextProjectId);
+    persistSelectedProject(nextProjectId);
+    setError(null);
+    try {
+      await loadExecutions(nextProjectId, requestHeaders);
+    } catch (selectionError) {
+      setError(selectionError instanceof Error ? selectionError.message : "Unable to load this project.");
+    }
+  }
+
+  return <>
+    <PageHeading eyebrow="Execution history" title="Review persisted test execution results." description="Execution workers record browser, API, and responsive runs here after they complete." />
+    {error && <div className="mb-4 flex items-start gap-3 rounded-lg border border-red-400/25 bg-red-400/10 p-4 text-sm text-red-100"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}
+    {loading ? <Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading executions...</CardContent></Card> : !projectId ? <EmptyState title="No project selected" description="Create a project before viewing execution history." /> : <>
+      <label className="mb-6 grid max-w-xl gap-1.5 text-sm text-muted-foreground">Project<select value={projectId} onChange={(event) => void selectProject(event.target.value)} className="h-10 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+      {executions.length === 0 ? <EmptyState title="No executions recorded" description="A connected execution worker will add real results here after it runs a test suite." /> : <div className="space-y-4">{executions.map((execution) => <Card key={execution.id}><CardHeader className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"><div><CardTitle>Execution {execution.id.slice(0, 8)}</CardTitle><p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground"><Clock3 className="h-4 w-4" />{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(execution.created_at))}</p></div><Badge tone={tone(execution.status)}>{execution.status}</Badge></CardHeader><CardContent><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"><Metric label="Total" value={execution.total_tests} /><Metric label="Passed" value={execution.passed_tests} /><Metric label="Failed" value={execution.failed_tests} /><Metric label="Skipped" value={execution.skipped_tests} /><Metric label="Duration" value={duration(execution.duration_seconds)} /></div><div className="mt-4 flex flex-wrap gap-2 text-sm text-muted-foreground">{execution.branch && <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-white/[0.03] px-2.5 py-1"><GitBranch className="h-3.5 w-3.5" />{execution.branch}</span>}{execution.commit_sha && <span className="rounded-md border border-border bg-white/[0.03] px-2.5 py-1 font-mono text-xs">{execution.commit_sha}</span>}{execution.browsers.map((browser) => <Badge key={browser} tone="cyan">{browser}</Badge>)}</div></CardContent></Card>)}</div>}
+    </>}
+  </>;
+}
+
+function Metric({ label, value }: { label: string; value: string | number }) {
+  return <div className="rounded-md border border-border bg-white/[0.03] p-3"><p className="text-xl font-semibold">{value}</p><p className="mt-1 text-xs text-muted-foreground">{label}</p></div>;
 }

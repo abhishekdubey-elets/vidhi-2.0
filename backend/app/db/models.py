@@ -207,6 +207,37 @@ class Integration(Base, TimestampMixin):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
+class GitHubAppInstallationAttempt(Base, TimestampMixin):
+    __tablename__ = "github_app_installation_attempts"
+
+    id = uuid_pk()
+    organization_id = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    user_id = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WebhookDelivery(Base, TimestampMixin):
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (UniqueConstraint("provider", "delivery_id", name="uq_webhook_delivery_provider_id"),)
+
+    id = uuid_pk()
+    organization_id = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="SET NULL"))
+    integration_id = mapped_column(UUID(as_uuid=True), ForeignKey("integrations.id", ondelete="SET NULL"))
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    delivery_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    action: Mapped[str | None] = mapped_column(String(120))
+    installation_id: Mapped[str | None] = mapped_column(String(80), index=True)
+    status: Mapped[str] = mapped_column(String(40), nullable=False, default="received")
+    payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    project_id = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"))
+    repository_id = mapped_column(UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="SET NULL"))
+    result: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
 class WorkflowPipeline(Base, TimestampMixin):
     __tablename__ = "workflow_pipelines"
 
