@@ -13,8 +13,10 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from app.db.models import AIAnalysis, Execution, Integration, Repository, TestCase, WebhookDelivery
+from app.db.models import AIAnalysis, Execution, ExecutionPlan, Integration, Repository, TestCase, WebhookDelivery
 from app.db.session import SessionLocal
+from app.services.pipeline import PipelineContext, PipelineStep, run_pipeline
+from app.workers.pipeline_recorder import DatabaseStepRecorder
 from app.services.github_app import GitHubAppError, installation_access_token
 from app.services.github_oauth import GitHubOAuthError, create_pull_request_comment, decrypt_credentials, repository_full_name
 from app.services.gitlab_oauth import GitLabOAuthError, create_merge_request_note
@@ -197,7 +199,35 @@ async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple
     }
 
 
+def _plan_trigger(delivery: WebhookDelivery) -> str:
+    """Map a provider event onto the trigger vocabulary stored on the plan."""
+    event = str(getattr(delivery, "event", "") or "").lower()
+    if "pull_request" in event or "merge_request" in event:
+        return "pull_request"
+    if "push" in event:
+        return "push"
+    if "release" in event:
+        return "release"
+    if "tag" in event:
+        return "tag"
+    return event or "webhook"
+
+
 async def process_delivery(delivery_id: UUID) -> None:
+    """
+    Run the QA pipeline for one webhook delivery.
+
+    The observable contract is unchanged: the same delivery status transitions,
+    the same `delivery.result` keys, and the same exceptions treated as failure.
+    What is new is that the work is decomposed into recorded `ExecutionStep`
+    rows hanging off an `ExecutionPlan`, so a run can be inspected stage by stage
+    and a failure points at the stage that caused it.
+
+    A fresh plan is created per attempt. The runner supports skipping
+    already-completed steps, but that is only safe once step outputs are
+    rehydrated into the context on resume — until then, resuming mid-pipeline
+    would skip the clone while still needing the checkout it produced.
+    """
     async with SessionLocal() as session:
         delivery_result = await session.execute(select(WebhookDelivery).where(WebhookDelivery.id == delivery_id).with_for_update(skip_locked=True))
         delivery = delivery_result.scalar_one_or_none()
@@ -215,11 +245,51 @@ async def process_delivery(delivery_id: UUID) -> None:
         integration = (await session.execute(select(Integration).where(Integration.id == delivery.integration_id))).scalar_one()
         branch = delivery_branch(delivery, repository)
         checkout = Path(tempfile.mkdtemp(prefix="qautoai-"))
-        try:
-            token = await access_token(integration)
-            await clone_repository(repository, delivery.provider, token, branch, checkout)
+
+        plan = ExecutionPlan(
+            project_id=delivery.project_id,
+            repository_id=delivery.repository_id,
+            webhook_delivery_id=delivery.id,
+            trigger=_plan_trigger(delivery),
+            status="running",
+            branch=branch,
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(plan)
+        await session.commit()
+
+        recorder = DatabaseStepRecorder(plan.id)
+        context = PipelineContext(plan_id=plan.id)
+
+        async def step_authenticate(ctx: PipelineContext) -> dict:
+            ctx.set("token", await access_token(integration))
+            return {"provider": integration.provider}
+
+        async def step_clone(ctx: PipelineContext) -> dict:
+            await clone_repository(repository, delivery.provider, ctx.get("token"), branch, checkout)
+            return {"branch": branch, "checkout": str(checkout)}
+
+        async def step_analyze(ctx: PipelineContext) -> dict:
             output = local_analysis(repository, branch, checkout)
-            analysis = AIAnalysis(project_id=delivery.project_id, kind=f"{delivery.provider}_webhook_analysis", input_ref=str(delivery.id), output=output)
+            ctx.set("output", output)
+            return {"counts": output.get("counts", {})}
+
+        async def step_execute(ctx: PipelineContext) -> dict:
+            execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout)
+            ctx.set("execution", execution)
+            ctx.set("execution_result", execution_result)
+            return execution_result
+
+        async def step_persist(ctx: PipelineContext) -> dict:
+            # One commit covering analysis, generated cases and the execution,
+            # matching the transaction boundary this worker has always used.
+            output = ctx.get("output")
+            analysis = AIAnalysis(
+                project_id=delivery.project_id,
+                kind=f"{delivery.provider}_webhook_analysis",
+                input_ref=str(delivery.id),
+                output=output,
+            )
             session.add(analysis)
             existing = await session.execute(select(TestCase).where(TestCase.project_id == delivery.project_id))
             keys = {case.source_trace.get("dedupe_key") for case in existing.scalars().all() if isinstance(case.source_trace, dict)}
@@ -229,33 +299,81 @@ async def process_delivery(delivery_id: UUID) -> None:
                     continue
                 session.add(TestCase(project_id=delivery.project_id, **case_payload))
                 created += 1
-            execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout)
+            execution = ctx.get("execution")
             if execution:
                 session.add(execution)
             await session.commit()
+
+            ctx.set("analysis_id", str(analysis.id))
+            ctx.set("created", created)
+            if execution is not None:
+                plan.execution_id = execution.id
+                await session.commit()
+            return {"created_test_cases": created, "analysis_id": str(analysis.id)}
+
+        async def step_publish(ctx: PipelineContext) -> dict:
+            output = ctx.get("output")
+            execution_result = ctx.get("execution_result")
             execution_summary = (
                 f" Playwright executed {execution_result['total_tests']} tests with {execution_result['failed_tests']} failures."
                 if execution_result["executed"]
                 else f" Playwright was not run: {execution_result['reason']}."
             )
-            comment = f"QAutoAI re-analyzed `{branch}`. Detected {output['counts']['routes_detected']} routes and {output['counts']['api_endpoints_detected']} API endpoints; created {created} new draft test cases.{execution_summary}"
+            comment = f"QAutoAI re-analyzed `{branch}`. Detected {output['counts']['routes_detected']} routes and {output['counts']['api_endpoints_detected']} API endpoints; created {ctx.get('created')} new draft test cases.{execution_summary}"
             reference = review_reference(delivery)
             if reference:
                 if delivery.provider == "github":
-                    await create_pull_request_comment(token, repository_full_name(repository.url), reference[1], comment)
+                    await create_pull_request_comment(ctx.get("token"), repository_full_name(repository.url), reference[1], comment)
                 else:
-                    await create_merge_request_note(token, reference[0], reference[1], comment)
-            delivery.status = "completed"
-            delivery.result = {
-                "branch": branch,
-                "created_test_cases": created,
-                "analysis_id": str(analysis.id),
-                "execution": execution_result,
-                "comment_posted": bool(reference),
-            }
+                    await create_merge_request_note(ctx.get("token"), reference[0], reference[1], comment)
+            ctx.set("comment_posted", bool(reference))
+            return {"comment_posted": bool(reference)}
+
+        async def step_cleanup(ctx: PipelineContext) -> dict:
+            shutil.rmtree(checkout, ignore_errors=True)
+            return {"removed": str(checkout)}
+
+        steps = [
+            PipelineStep("authenticate", step_authenticate),
+            PipelineStep("clone", step_clone),
+            PipelineStep("analyze", step_analyze),
+            PipelineStep("execute_tests", step_execute),
+            PipelineStep("persist", step_persist),
+            PipelineStep("publish_review", step_publish),
+            # Always runs, so an early failure cannot leak the checkout.
+            PipelineStep("cleanup", step_cleanup, cleanup=True),
+        ]
+
+        try:
+            result = await run_pipeline(steps, context, recorder)
+            await recorder.flush_logs(context.logs)
+
+            plan.status = result.status
+            plan.duration_ms = result.duration_ms
+            plan.finished_at = datetime.now(timezone.utc)
+            plan.error_message = result.error
+
+            if result.succeeded:
+                delivery.status = "completed"
+                delivery.result = {
+                    "branch": branch,
+                    "created_test_cases": context.get("created", 0),
+                    "analysis_id": context.get("analysis_id"),
+                    "execution": context.get("execution_result"),
+                    "comment_posted": bool(context.get("comment_posted")),
+                    "plan_id": str(plan.id),
+                }
+            else:
+                # Preserves the previous outcome for a mid-run failure: the
+                # business transaction is discarded and the delivery is failed.
+                await session.rollback()
+                delivery.status = "failed"
+                delivery.error_message = (result.error or f"Pipeline stopped at '{result.failed}'")[:4000]
             delivery.processed_at = datetime.now(timezone.utc)
             await session.commit()
         except (GitHubAppError, GitHubOAuthError, GitLabOAuthError, RuntimeError, OSError) as exc:
+            # The runner converts handler failures into a result, so reaching
+            # here means the failure was outside a step.
             await session.rollback()
             delivery.status = "failed"
             delivery.error_message = str(exc)[:4000]
