@@ -11,7 +11,13 @@ import type {
   BugReportCreate,
   DashboardMetrics,
   Execution,
+  ExecutionArtifact,
   ExecutionCreate,
+  ExecutionLogEntry,
+  ExecutionPlan,
+  ExecutionPlanDetail,
+  ExecutionTimeline,
+  Page,
   GitBranch,
   GitHubAppStatus,
   GitRepositoryOption,
@@ -229,6 +235,14 @@ export const keys = {
   pipelines: (id: UUID) => `projects/${id}/workflow-pipelines`,
   releaseReports: (id: UUID) => `projects/${id}/release-reports`,
   repositories: (id: UUID) => `projects/${id}/repositories`,
+  executionPlans: (id: UUID, scope = "") => `projects/${id}/execution-plans${scope ? `/${scope}` : ""}`,
+  executionPlan: (projectId: UUID, planId: UUID) => `projects/${projectId}/execution-plans/${planId}`,
+  executionTimeline: (projectId: UUID, planId: UUID) =>
+    `projects/${projectId}/execution-plans/${planId}/timeline`,
+  executionPlanLogs: (projectId: UUID, planId: UUID, scope = "") =>
+    `projects/${projectId}/execution-plans/${planId}/logs${scope ? `/${scope}` : ""}`,
+  executionPlanArtifacts: (projectId: UUID, planId: UUID) =>
+    `projects/${projectId}/execution-plans/${planId}/artifacts`,
   repositoryAnalysis: (projectId: UUID, repositoryId: UUID) =>
     `projects/${projectId}/repositories/${repositoryId}/analysis`,
   branches: (projectId: UUID, repositoryId: UUID) =>
@@ -240,3 +254,47 @@ export const keys = {
   githubRepositories: () => "integrations/github/repositories",
   gitlabRepositories: () => "integrations/gitlab/repositories"
 } as const;
+
+/* -- Execution pipeline ---------------------------------------------------- */
+
+export const listExecutionPlans = (
+  projectId: UUID,
+  params: { limit?: number; offset?: number; status?: string; trigger?: string; branch?: string } = {}
+) => {
+  const query = new URLSearchParams();
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset !== undefined) query.set("offset", String(params.offset));
+  // "all" is the inert sentinel the filter controls use.
+  if (params.status && params.status !== "all") query.set("status", params.status);
+  if (params.trigger && params.trigger !== "all") query.set("trigger", params.trigger);
+  if (params.branch) query.set("branch", params.branch);
+  const suffix = query.toString();
+  return request<Page<ExecutionPlan>>(
+    `/projects/${projectId}/execution-plans${suffix ? `?${suffix}` : ""}`
+  );
+};
+
+export const getExecutionPlan = (projectId: UUID, planId: UUID) =>
+  request<ExecutionPlanDetail>(`/projects/${projectId}/execution-plans/${planId}`);
+
+export const getExecutionTimeline = (projectId: UUID, planId: UUID, includeLogs = true) =>
+  request<ExecutionTimeline>(
+    `/projects/${projectId}/execution-plans/${planId}/timeline?include_logs=${includeLogs}`
+  );
+
+export const listExecutionPlanLogs = (
+  projectId: UUID,
+  planId: UUID,
+  params: { limit?: number; offset?: number; level?: string } = {}
+) => {
+  const query = new URLSearchParams();
+  query.set("limit", String(params.limit ?? 200));
+  query.set("offset", String(params.offset ?? 0));
+  if (params.level && params.level !== "all") query.set("level", params.level);
+  return request<Page<ExecutionLogEntry>>(
+    `/projects/${projectId}/execution-plans/${planId}/logs?${query.toString()}`
+  );
+};
+
+export const listExecutionPlanArtifacts = (projectId: UUID, planId: UUID) =>
+  request<ExecutionArtifact[]>(`/projects/${projectId}/execution-plans/${planId}/artifacts`);

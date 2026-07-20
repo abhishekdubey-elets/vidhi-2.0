@@ -13,6 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.dependencies import Principal, get_current_principal, require_roles
 from app.auth.security import create_access_token, hash_password, verify_password
 from app.db.models import (
+    ExecutionArtifact,
+    ExecutionLog,
+    ExecutionPlan,
+    ExecutionStep,
+    SandboxSession,
     AIAnalysis,
     BugReport,
     Execution,
@@ -40,17 +45,25 @@ from app.models.schemas import (
     BugReportCreate,
     BugReportRead,
     DashboardMetrics,
+    ExecutionArtifactRead,
     ExecutionCreate,
+    ExecutionLogPage,
+    ExecutionLogRead,
+    ExecutionPlanDetailRead,
+    ExecutionPlanPage,
+    ExecutionPlanRead,
     ExecutionRead,
-    IntegrationCreate,
-    IntegrationRead,
-    GitHubAuthorizationRead,
+    ExecutionStepRead,
+    ExecutionTimelineRead,
     GitHubAppInstallationUrlRead,
     GitHubAppStatusRead,
+    GitHubAuthorizationRead,
     GitHubBranchRead,
     GitHubPullRequestRead,
     GitHubRepositoryRead,
     GitLabAuthorizationRead,
+    IntegrationCreate,
+    IntegrationRead,
     LoginRequest,
     OpenAPIImportRequest,
     OpenAPIImportResult,
@@ -59,17 +72,19 @@ from app.models.schemas import (
     ProjectInputSourceCreate,
     ProjectInputSourceRead,
     ProjectRead,
-    RepositoryCreate,
+    ReleaseReportCreate,
+    ReleaseReportRead,
     RepositoryAnalysisRequest,
     RepositoryAnalysisResult,
     RepositoryAnalysisSummary,
+    RepositoryCreate,
     RepositoryRead,
-    ReleaseReportCreate,
-    ReleaseReportRead,
+    SandboxSessionRead,
     ScreenshotRead,
     SignupRequest,
     TestCaseCreate,
     TestCaseRead,
+    TimelineEntryRead,
     UserRead,
     WebsiteScanCreate,
     WebsiteScanRead,
@@ -95,6 +110,7 @@ from app.services.github_oauth import (
     parse_oauth_state,
     repository_full_name,
 )
+from app.services.execution_timeline import build_timeline, summarise_timeline
 from app.services.github_app import (
     GITHUB_APP_INSTALL_COOKIE,
     GitHubAppError,
@@ -1627,3 +1643,179 @@ async def create_integration(
     await session.commit()
     await session.refresh(integration)
     return IntegrationRead.model_validate(integration)
+
+
+# ---------------------------------------------------------------------------
+# Execution pipeline reads
+# ---------------------------------------------------------------------------
+
+
+async def ensure_execution_plan(session: AsyncSession, project_id: UUID, plan_id: UUID) -> ExecutionPlan:
+    """Scope a plan to its project, which `ensure_project` has already scoped to the org."""
+    result = await session.execute(
+        select(ExecutionPlan).where(ExecutionPlan.id == plan_id, ExecutionPlan.project_id == project_id)
+    )
+    plan = result.scalar_one_or_none()
+    if plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Execution plan not found")
+    return plan
+
+
+@router.get("/projects/{project_id}/execution-plans", response_model=ExecutionPlanPage)
+async def list_execution_plans(
+    project_id: UUID,
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    plan_status: str | None = Query(default=None, alias="status"),
+    trigger: str | None = Query(default=None),
+    branch: str | None = Query(default=None),
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> ExecutionPlanPage:
+    await ensure_project(session, project_id, principal.organization_id)
+
+    filters = [ExecutionPlan.project_id == project_id]
+    if plan_status:
+        filters.append(ExecutionPlan.status == plan_status)
+    if trigger:
+        filters.append(ExecutionPlan.trigger == trigger)
+    if branch:
+        filters.append(ExecutionPlan.branch == branch)
+
+    total = await session.scalar(select(func.count()).select_from(ExecutionPlan).where(*filters)) or 0
+    rows = await session.scalars(
+        select(ExecutionPlan)
+        .where(*filters)
+        .order_by(ExecutionPlan.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return ExecutionPlanPage(
+        items=[ExecutionPlanRead.model_validate(row) for row in rows.all()],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/projects/{project_id}/execution-plans/{plan_id}", response_model=ExecutionPlanDetailRead)
+async def get_execution_plan(
+    project_id: UUID,
+    plan_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> ExecutionPlanDetailRead:
+    await ensure_project(session, project_id, principal.organization_id)
+    plan = await ensure_execution_plan(session, project_id, plan_id)
+
+    steps = await session.scalars(
+        select(ExecutionStep).where(ExecutionStep.plan_id == plan_id).order_by(ExecutionStep.sequence.asc())
+    )
+    sandboxes = await session.scalars(
+        select(SandboxSession).where(SandboxSession.plan_id == plan_id).order_by(SandboxSession.created_at.asc())
+    )
+
+    detail = ExecutionPlanDetailRead.model_validate(plan)
+    detail.steps = [ExecutionStepRead.model_validate(row) for row in steps.all()]
+    detail.sandbox_sessions = [SandboxSessionRead.model_validate(row) for row in sandboxes.all()]
+    return detail
+
+
+@router.get("/projects/{project_id}/execution-plans/{plan_id}/timeline", response_model=ExecutionTimelineRead)
+async def get_execution_plan_timeline(
+    project_id: UUID,
+    plan_id: UUID,
+    include_logs: bool = Query(default=True),
+    log_limit: int = Query(default=200, ge=0, le=2000),
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> ExecutionTimelineRead:
+    """
+    Steps, sandbox sessions and logs merged into one ordered view.
+
+    Logs are capped rather than unbounded: a long run emits thousands of lines,
+    and a timeline that grows without limit stops being renderable. The full
+    stream is available from the paginated logs route.
+    """
+    await ensure_project(session, project_id, principal.organization_id)
+    await ensure_execution_plan(session, project_id, plan_id)
+
+    steps = (
+        await session.scalars(
+            select(ExecutionStep).where(ExecutionStep.plan_id == plan_id).order_by(ExecutionStep.sequence.asc())
+        )
+    ).all()
+    sandboxes = (
+        await session.scalars(
+            select(SandboxSession).where(SandboxSession.plan_id == plan_id).order_by(SandboxSession.created_at.asc())
+        )
+    ).all()
+
+    logs = []
+    if include_logs and log_limit:
+        logs = (
+            await session.scalars(
+                select(ExecutionLog)
+                .where(ExecutionLog.plan_id == plan_id)
+                .order_by(ExecutionLog.created_at.asc())
+                .limit(log_limit)
+            )
+        ).all()
+
+    entries = build_timeline(steps=steps, sandbox_sessions=sandboxes, logs=logs, include_logs=include_logs)
+    return ExecutionTimelineRead(
+        plan_id=plan_id,
+        entries=[TimelineEntryRead(**entry.to_dict()) for entry in entries],
+        summary=summarise_timeline(entries),
+    )
+
+
+@router.get("/projects/{project_id}/execution-plans/{plan_id}/logs", response_model=ExecutionLogPage)
+async def list_execution_plan_logs(
+    project_id: UUID,
+    plan_id: UUID,
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    level: str | None = Query(default=None),
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> ExecutionLogPage:
+    """Oldest first, so a client can tail forward by advancing the offset."""
+    await ensure_project(session, project_id, principal.organization_id)
+    await ensure_execution_plan(session, project_id, plan_id)
+
+    filters = [ExecutionLog.plan_id == plan_id]
+    if level:
+        filters.append(ExecutionLog.level == level)
+
+    total = await session.scalar(select(func.count()).select_from(ExecutionLog).where(*filters)) or 0
+    rows = await session.scalars(
+        select(ExecutionLog).where(*filters).order_by(ExecutionLog.created_at.asc()).limit(limit).offset(offset)
+    )
+    return ExecutionLogPage(
+        items=[ExecutionLogRead.model_validate(row) for row in rows.all()],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/projects/{project_id}/execution-plans/{plan_id}/artifacts", response_model=list[ExecutionArtifactRead])
+async def list_execution_plan_artifacts(
+    project_id: UUID,
+    plan_id: UUID,
+    kind: str | None = Query(default=None),
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> list[ExecutionArtifactRead]:
+    await ensure_project(session, project_id, principal.organization_id)
+    await ensure_execution_plan(session, project_id, plan_id)
+
+    filters = [ExecutionArtifact.plan_id == plan_id]
+    if kind:
+        filters.append(ExecutionArtifact.kind == kind)
+
+    rows = await session.scalars(
+        select(ExecutionArtifact).where(*filters).order_by(ExecutionArtifact.created_at.asc())
+    )
+    return [ExecutionArtifactRead.model_validate(row) for row in rows.all()]

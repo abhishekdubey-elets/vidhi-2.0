@@ -538,3 +538,126 @@ export type GitHubAppStatus = {
 
 export type AuthorizationUrl = { authorization_url: string };
 export type InstallationUrl = { installation_url: string };
+
+/* -- Execution pipeline ---------------------------------------------------- */
+
+export type ExecutionStep = {
+  id: UUID;
+  plan_id: UUID;
+  name: string;
+  sequence: number;
+  status: string;
+  attempt: number;
+  started_at: ISODateTime | null;
+  finished_at: ISODateTime | null;
+  duration_ms: number | null;
+  error_message: string | null;
+  output: Record<string, unknown>;
+  created_at: ISODateTime;
+};
+
+export type ExecutionLogEntry = {
+  id: UUID;
+  plan_id: UUID;
+  step_id: UUID | null;
+  level: string;
+  message: string;
+  context: Record<string, unknown>;
+  created_at: ISODateTime;
+};
+
+export type SandboxSession = {
+  id: UUID;
+  plan_id: UUID;
+  runtime: string;
+  image: string | null;
+  external_id: string | null;
+  status: string;
+  started_at: ISODateTime | null;
+  finished_at: ISODateTime | null;
+  /** Null on a terminal session means the environment was never torn down. */
+  cleaned_up_at: ISODateTime | null;
+  error_message: string | null;
+};
+
+export type ExecutionArtifact = {
+  id: UUID;
+  plan_id: UUID;
+  step_id: UUID | null;
+  kind: string;
+  name: string | null;
+  storage_url: string;
+  content_type: string | null;
+  size_bytes: number | null;
+  metadata: Record<string, unknown>;
+  created_at: ISODateTime;
+};
+
+export type ExecutionPlan = {
+  id: UUID;
+  project_id: UUID;
+  repository_id: UUID | null;
+  execution_id: UUID | null;
+  webhook_delivery_id: UUID | null;
+  pull_request_id: UUID | null;
+  trigger: string;
+  status: string;
+  branch: string | null;
+  commit_sha: string | null;
+  strategy: string | null;
+  risk_score: number | null;
+  risk_band: string | null;
+  started_at: ISODateTime | null;
+  finished_at: ISODateTime | null;
+  duration_ms: number | null;
+  error_message: string | null;
+  created_at: ISODateTime;
+  updated_at: ISODateTime;
+};
+
+export type ExecutionPlanDetail = ExecutionPlan & {
+  impact: Record<string, unknown>;
+  dependency_graph: Record<string, unknown>;
+  selection: Record<string, unknown>;
+  steps: ExecutionStep[];
+  sandbox_sessions: SandboxSession[];
+};
+
+/** `kind` discriminates how an entry should be rendered. */
+export type TimelineEntry = {
+  kind: "step" | "sandbox" | "log";
+  name: string;
+  status: string | null;
+  at: ISODateTime | null;
+  finished_at: ISODateTime | null;
+  duration_ms: number | null;
+  sequence: number | null;
+  message: string | null;
+  level: string | null;
+  detail: Record<string, unknown>;
+};
+
+export type ExecutionTimeline = {
+  plan_id: UUID;
+  entries: TimelineEntry[];
+  summary: {
+    entries?: number;
+    steps?: number;
+    steps_completed?: number;
+    steps_failed?: number;
+    failed_step?: string | null;
+    sandboxes?: number;
+    leaked_sandboxes?: number;
+    isolated?: boolean;
+    total_step_ms?: number;
+    errors?: number;
+  };
+};
+
+/** These endpoints paginate, unlike the older bare-array list routes. */
+export type Page<T> = {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+};

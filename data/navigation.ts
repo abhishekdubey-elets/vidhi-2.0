@@ -102,6 +102,13 @@ export const navSections: NavSection[] = [
     label: "Quality",
     items: [
       {
+        label: "Pipelines",
+        href: "/pipelines",
+        icon: Workflow,
+        description: "Automated runs triggered by repository events",
+        keywords: ["pipeline", "run", "ci", "plan", "timeline", "webhook", "automated"]
+      },
+      {
         label: "Executions",
         href: "/executions",
         icon: Play,

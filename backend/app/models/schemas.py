@@ -381,3 +381,131 @@ class DashboardMetrics(BaseModel):
     total_duration_seconds: int
     total_bug_reports: int
     open_bug_reports: int
+
+
+# ---------------------------------------------------------------------------
+# Execution pipeline reads
+#
+# These endpoints accept limit/offset and return a paginated envelope, unlike
+# the older list routes which return bare arrays. A plan's logs are unbounded —
+# a single run can emit thousands of lines — so returning everything was never
+# an option here, and a client cannot page without knowing the total.
+# ---------------------------------------------------------------------------
+
+
+class ExecutionStepRead(ORMModel):
+    id: UUID
+    plan_id: UUID
+    name: str
+    sequence: int
+    status: str
+    attempt: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_ms: int | None = None
+    error_message: str | None = None
+    output: dict
+    created_at: datetime
+
+
+class ExecutionLogRead(ORMModel):
+    id: UUID
+    plan_id: UUID
+    step_id: UUID | None = None
+    level: str
+    message: str
+    context: dict
+    created_at: datetime
+
+
+class SandboxSessionRead(ORMModel):
+    id: UUID
+    plan_id: UUID
+    runtime: str
+    image: str | None = None
+    external_id: str | None = None
+    status: str
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    cleaned_up_at: datetime | None = None
+    error_message: str | None = None
+
+
+class ExecutionArtifactRead(ORMModel):
+    id: UUID
+    plan_id: UUID
+    step_id: UUID | None = None
+    kind: str
+    name: str | None = None
+    storage_url: str
+    content_type: str | None = None
+    size_bytes: int | None = None
+    metadata_json: dict = Field(serialization_alias="metadata")
+    created_at: datetime
+
+
+class ExecutionPlanRead(ORMModel):
+    """Plan summary. Excludes the graph blobs, which the detail route carries."""
+
+    id: UUID
+    project_id: UUID
+    repository_id: UUID | None = None
+    execution_id: UUID | None = None
+    webhook_delivery_id: UUID | None = None
+    pull_request_id: UUID | None = None
+    trigger: str
+    status: str
+    branch: str | None = None
+    commit_sha: str | None = None
+    strategy: str | None = None
+    risk_score: int | None = None
+    risk_band: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_ms: int | None = None
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ExecutionPlanDetailRead(ExecutionPlanRead):
+    """Adds the analysis blobs and the plan's steps and sandbox sessions."""
+
+    impact: dict
+    dependency_graph: dict
+    selection: dict
+    steps: list[ExecutionStepRead] = []
+    sandbox_sessions: list[SandboxSessionRead] = []
+
+
+class TimelineEntryRead(BaseModel):
+    kind: str
+    name: str
+    status: str | None = None
+    at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_ms: int | None = None
+    sequence: int | None = None
+    message: str | None = None
+    level: str | None = None
+    detail: dict = Field(default_factory=dict)
+
+
+class ExecutionTimelineRead(BaseModel):
+    plan_id: UUID
+    entries: list[TimelineEntryRead]
+    summary: dict
+
+
+class ExecutionPlanPage(BaseModel):
+    items: list[ExecutionPlanRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class ExecutionLogPage(BaseModel):
+    items: list[ExecutionLogRead]
+    total: int
+    limit: int
+    offset: int
