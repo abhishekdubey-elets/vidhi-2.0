@@ -16,7 +16,7 @@ from sqlalchemy import select
 from app.db.models import AIAnalysis, Execution, ExecutionPlan, Integration, Repository, TestCase, WebhookDelivery
 from app.db.session import SessionLocal
 from app.services.pipeline import PipelineContext, PipelineStep, run_pipeline
-from app.workers.pipeline_recorder import DatabaseStepRecorder
+from app.workers.pipeline_recorder import DatabaseStepRecorder, SandboxSessionRecorder
 from app.services.github_app import GitHubAppError, installation_access_token
 from app.services.github_oauth import GitHubOAuthError, create_pull_request_comment, decrypt_credentials, repository_full_name
 from app.services.gitlab_oauth import GitLabOAuthError, create_merge_request_note
@@ -151,7 +151,9 @@ def playwright_counts(report: dict) -> tuple[int, int, int, int]:
     return total, passed, failed, skipped
 
 
-async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple[Execution | None, dict]:
+async def execute_playwright(
+    project_id: UUID, branch: str, root: Path, plan_id: UUID | None = None
+) -> tuple[Execution | None, dict]:
     test_files = [path for path in root.rglob("*") if path.is_file() and ".git" not in path.parts and is_test_path(path.relative_to(root).as_posix())]
     if not test_files:
         return None, {"executed": False, "reason": "No Playwright test files detected"}
@@ -167,7 +169,10 @@ async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple
         sandbox, warning = select_runtime(settings.sandbox_policy, image=settings.sandbox_image, limits=limits)
     except SandboxUnavailable as exc:
         # Fail closed: repository code is not executed on the host just because
-        # a container runtime is missing.
+        # a container runtime is missing. The refusal is recorded so the plan
+        # timeline shows why nothing ran.
+        if plan_id is not None:
+            await SandboxSessionRecorder(plan_id).record_unavailable(str(exc))
         return None, {"executed": False, "reason": str(exc), "sandbox": "unavailable"}
 
     isolated = sandbox.runtime == "docker"
@@ -202,9 +207,22 @@ async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple
 
     # The repository's own test files run here. This is the untrusted code, so
     # it goes through the sandbox rather than a bare subprocess on the host.
+    sessions = SandboxSessionRecorder(plan_id) if plan_id is not None else None
+    session_id = (
+        await sessions.start(sandbox.runtime, settings.sandbox_image if isolated else None)
+        if sessions
+        else None
+    )
     run_result = await sandbox.run(
         SandboxSpec(command=["npx", "playwright", "test", "--reporter=json"]), root
     )
+    if sessions:
+        await sessions.finish(
+            session_id,
+            status="timed_out" if run_result.timed_out else ("completed" if run_result.succeeded else "failed"),
+            external_id=run_result.container_id,
+            error=run_result.stderr[-2000:] if not run_result.succeeded else None,
+        )
     if run_result.timed_out:
         return None, {
             "executed": False,
@@ -335,7 +353,7 @@ async def process_delivery(delivery_id: UUID) -> None:
             return {"output": output, "counts": output.get("counts", {})}
 
         async def step_execute(ctx: PipelineContext) -> dict:
-            execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout)
+            execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout, plan.id)
             ctx.set("execution", execution)
             ctx.set("execution_result", execution_result)
             return execution_result

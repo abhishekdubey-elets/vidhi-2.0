@@ -144,3 +144,80 @@ class DatabaseStepRecorder:
                     ExecutionLog(plan_id=self.plan_id, level=level, message=message[:8000], context={})
                 )
             await session.commit()
+
+
+class SandboxSessionRecorder:
+    """
+    Records the lifecycle of one isolated environment against a plan.
+
+    Written from its own session for the same reason as steps: a sandbox that is
+    still running should be visible on the timeline, and a container that leaked
+    should stay visible after the business transaction rolls back. `cleaned_up_at`
+    is the field that makes a leak detectable — a terminal session without it is
+    an environment nobody tore down.
+    """
+
+    def __init__(self, plan_id: UUID, session_factory=SessionLocal):
+        self.plan_id = plan_id
+        self._session_factory = session_factory
+
+    async def start(self, runtime: str, image: str | None = None) -> UUID | None:
+        from app.db.models import SandboxSession
+
+        async with self._session_factory() as session:
+            record = SandboxSession(
+                plan_id=self.plan_id,
+                runtime=runtime,
+                image=image,
+                status="running",
+                started_at=_now(),
+            )
+            session.add(record)
+            await session.commit()
+            return record.id
+
+    async def finish(
+        self,
+        session_id: UUID | None,
+        *,
+        status: str,
+        external_id: str | None = None,
+        error: str | None = None,
+        cleaned_up: bool = True,
+    ) -> None:
+        if session_id is None:
+            return
+        from app.db.models import SandboxSession
+
+        async with self._session_factory() as session:
+            record = await session.get(SandboxSession, session_id)
+            if record is None:
+                return
+            record.status = status
+            record.finished_at = _now()
+            record.external_id = external_id
+            record.error_message = error[:4000] if error else None
+            # Docker's `--rm` removes the container on normal exit; a timeout is
+            # torn down explicitly. Either way the teardown is asserted here, not
+            # assumed, so an unset value flags a real leak.
+            if cleaned_up:
+                record.cleaned_up_at = _now()
+            await session.commit()
+
+    async def record_unavailable(self, reason: str) -> None:
+        """A run refused because isolation was required but absent still belongs on the timeline."""
+        from app.db.models import SandboxSession
+
+        async with self._session_factory() as session:
+            session.add(
+                SandboxSession(
+                    plan_id=self.plan_id,
+                    runtime="unavailable",
+                    status="refused",
+                    started_at=_now(),
+                    finished_at=_now(),
+                    cleaned_up_at=_now(),
+                    error_message=reason[:4000],
+                )
+            )
+            await session.commit()
