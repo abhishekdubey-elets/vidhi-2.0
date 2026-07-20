@@ -309,3 +309,194 @@ class Log(Base, TimestampMixin):
     level: Mapped[str] = mapped_column(String(40), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     context: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Autonomous execution pipeline
+#
+# Additive only — nothing above this line changes. An execution plan is one run
+# of the pipeline for one repository event, decomposed into resumable steps.
+#
+# The dependency graph, impact graph and risk assessment live as JSONB on
+# ExecutionPlan rather than in their own tables: they are produced together,
+# read together as one document, and never queried relationally. Normalising a
+# graph into rows would cost a join per node for no benefit.
+# ---------------------------------------------------------------------------
+
+
+class Commit(Base, TimestampMixin):
+    __tablename__ = "commits"
+    __table_args__ = (UniqueConstraint("repository_id", "sha", name="uq_commits_repository_sha"),)
+
+    id = uuid_pk()
+    repository_id = mapped_column(UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False)
+    sha: Mapped[str] = mapped_column(String(80), nullable=False)
+    branch: Mapped[str | None] = mapped_column(String(255))
+    message: Mapped[str | None] = mapped_column(Text)
+    author_name: Mapped[str | None] = mapped_column(String(255))
+    author_email: Mapped[str | None] = mapped_column(String(320))
+    authored_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    changed_files: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+
+
+class PullRequestRecord(Base, TimestampMixin):
+    """Stored pull request. Named to avoid clashing with the API read schema."""
+
+    __tablename__ = "pull_requests"
+    __table_args__ = (UniqueConstraint("repository_id", "number", name="uq_pull_requests_repository_number"),)
+
+    id = uuid_pk()
+    repository_id = mapped_column(UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False)
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(String(40), default="open", nullable=False)
+    draft: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    author: Mapped[str | None] = mapped_column(String(255))
+    base_branch: Mapped[str | None] = mapped_column(String(255))
+    head_branch: Mapped[str | None] = mapped_column(String(255))
+    review_url: Mapped[str | None] = mapped_column(Text)
+    review_posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ExecutionPlan(Base, TimestampMixin):
+    __tablename__ = "execution_plans"
+
+    id = uuid_pk()
+    project_id = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    repository_id = mapped_column(UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="SET NULL"))
+    execution_id = mapped_column(UUID(as_uuid=True), ForeignKey("executions.id", ondelete="SET NULL"))
+    webhook_delivery_id = mapped_column(UUID(as_uuid=True), ForeignKey("webhook_deliveries.id", ondelete="SET NULL"))
+    pull_request_id = mapped_column(UUID(as_uuid=True), ForeignKey("pull_requests.id", ondelete="SET NULL"))
+
+    trigger: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="pending", nullable=False)
+    branch: Mapped[str | None] = mapped_column(String(255))
+    commit_sha: Mapped[str | None] = mapped_column(String(80))
+
+    strategy: Mapped[str | None] = mapped_column(String(40))
+    risk_score: Mapped[int | None] = mapped_column(Integer)
+    risk_band: Mapped[str | None] = mapped_column(String(20))
+
+    impact: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    dependency_graph: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    selection: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class ExecutionStep(Base, TimestampMixin):
+    """One resumable stage. `sequence` is unique per plan so replays stay ordered."""
+
+    __tablename__ = "execution_steps"
+    __table_args__ = (UniqueConstraint("plan_id", "sequence", name="uq_execution_steps_plan_sequence"),)
+
+    id = uuid_pk()
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"), nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="pending", nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    output: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class ExecutionLog(Base, TimestampMixin):
+    __tablename__ = "execution_logs"
+
+    id = uuid_pk()
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"), nullable=False)
+    step_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_steps.id", ondelete="CASCADE"))
+    level: Mapped[str] = mapped_column(String(20), default="info", nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    context: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class ExecutionArtifact(Base, TimestampMixin):
+    __tablename__ = "execution_artifacts"
+
+    id = uuid_pk()
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"), nullable=False)
+    step_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_steps.id", ondelete="SET NULL"))
+    kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    name: Mapped[str | None] = mapped_column(Text)
+    storage_url: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str | None] = mapped_column(String(160))
+    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    # Aliased like ProjectInputSource: `metadata` is reserved on declarative classes.
+    metadata_json: Mapped[dict] = mapped_column("metadata", JSONB, default=dict, nullable=False)
+
+
+class CoverageSnapshot(Base, TimestampMixin):
+    __tablename__ = "coverage_snapshots"
+
+    id = uuid_pk()
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"))
+    project_id = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    commit_sha: Mapped[str | None] = mapped_column(String(80))
+    lines_total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    lines_covered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    percent: Mapped[float | None] = mapped_column(Numeric)
+    delta_percent: Mapped[float | None] = mapped_column(Numeric)
+    per_file: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class QualityScore(Base, TimestampMixin):
+    """Composite score. `components` holds the explainable breakdown."""
+
+    __tablename__ = "quality_scores"
+
+    id = uuid_pk()
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"))
+    project_id = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)
+    band: Mapped[str] = mapped_column(String(20), nullable=False)
+    components: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text)
+
+
+class SandboxSession(Base, TimestampMixin):
+    """Lifecycle of one isolated environment, including whether cleanup ran."""
+
+    __tablename__ = "sandbox_sessions"
+
+    id = uuid_pk()
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"), nullable=False)
+    runtime: Mapped[str] = mapped_column(String(40), nullable=False)
+    image: Mapped[str | None] = mapped_column(Text)
+    external_id: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(40), default="pending", nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cleaned_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class WorkerJob(Base, TimestampMixin):
+    """
+    Durable queue record. `idempotency_key` is unique, so re-delivering the same
+    webhook cannot enqueue the same work twice.
+    """
+
+    __tablename__ = "worker_jobs"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_worker_jobs_idempotency_key"),)
+
+    id = uuid_pk()
+    kind: Mapped[str] = mapped_column(String(80), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    plan_id = mapped_column(UUID(as_uuid=True), ForeignKey("execution_plans.id", ondelete="CASCADE"))
+    payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="queued", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_by: Mapped[str | None] = mapped_column(String(255))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_message: Mapped[str | None] = mapped_column(Text)
