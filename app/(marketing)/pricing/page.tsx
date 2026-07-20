@@ -18,7 +18,7 @@ export default function PricingPage() {
       <p className="mt-3 max-w-2xl text-muted-foreground">Start with AI-generated suites and scale into enterprise-grade release gates.</p>
       <div className="mt-10 grid gap-4 lg:grid-cols-4">
         {plans.map(([name, price, ...points]) => (
-          <Card key={name} className="bg-white/[0.035]">
+          <Card key={name} className="bg-surface-2">
             <CardHeader>
               <CardTitle>{name}</CardTitle>
               <div className="text-3xl font-semibold">{price}</div>

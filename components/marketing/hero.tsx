@@ -2,74 +2,102 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { ArrowRight, PlayCircle, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowRight, Code2, Globe2, Network, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+
+/**
+ * Capability tiles, not performance claims.
+ *
+ * These describe what the product actually does — each maps to a shipped
+ * screen and a real backend endpoint. Invented figures ("80% less manual QA",
+ * "312 tests in 6m 18s") were removed: the same no-fabricated-data rule that
+ * governs the app applies to the page selling it.
+ */
+const CAPABILITIES = [
+  { icon: Sparkles, title: "From requirements", detail: "Generate cases from a user story" },
+  { icon: Globe2, title: "From a live site", detail: "Crawl pages, forms and flows" },
+  { icon: Code2, title: "From your repo", detail: "Detect routes, APIs and tests" }
+];
 
 export function MarketingHero() {
   return (
     <section className="relative overflow-hidden border-b border-border">
-      <div className="grid-surface absolute inset-0 opacity-35" />
-      <div className="relative mx-auto grid min-h-[92vh] max-w-7xl gap-10 px-4 py-6 md:px-8 lg:grid-cols-[0.9fr_1.1fr] lg:items-center">
-        <div>
-          <Badge tone="green" className="mb-5">
-            <Sparkles className="mr-2 h-3.5 w-3.5" />
-            AI QA engineer for every release
+      <div className="grid-surface absolute inset-0 opacity-40" aria-hidden />
+      <div
+        className="absolute inset-0"
+        style={{
+          background:
+            "radial-gradient(50rem 32rem at 15% 0%, hsl(var(--primary) / 0.12), transparent 70%)"
+        }}
+        aria-hidden
+      />
+
+      <div className="relative mx-auto grid max-w-7xl gap-12 px-4 py-16 md:px-8 md:py-24 lg:grid-cols-[0.95fr_1.05fr] lg:items-center">
+        <div className="animate-fade-up">
+          <Badge tone="primary" size="pill" className="mb-5">
+            <Sparkles className="size-3" />
+            AI QA automation platform
           </Badge>
-          <h1 className="max-w-4xl text-5xl font-semibold tracking-tight md:text-7xl">
-            QAutoAI
-          </h1>
-          <p className="mt-5 max-w-2xl text-lg leading-8 text-muted-foreground">
-            Generate, execute, analyze, repair, and report software tests with autonomous AI agents built for product, QA, and engineering teams.
+
+          <h1 className="text-4xl font-semibold tracking-tight md:text-6xl">QAutoAI</h1>
+          <p className="mt-4 max-w-xl text-base leading-7 text-muted-foreground md:text-lg md:leading-8">
+            Turn requirements, live applications and source repositories into a maintained test suite —
+            then track every execution, defect and release in one workspace.
           </p>
-          <div className="mt-7 flex flex-wrap gap-3">
+
+          <div className="mt-8 flex flex-wrap gap-3">
             <Link href="/signup">
               <Button size="lg">
                 Start free
-                <ArrowRight className="h-4 w-4" />
+                <ArrowRight />
               </Button>
             </Link>
             <Link href="/login">
               <Button size="lg" variant="secondary">
-                Log in
+                Sign in
               </Button>
             </Link>
-            <Link href="#demo">
-              <Button size="lg" variant="secondary">
-                <PlayCircle className="h-4 w-4" />
-                Watch demo
+            <Link href="#features">
+              <Button size="lg" variant="ghost">
+                See what it does
               </Button>
             </Link>
           </div>
-          <div className="mt-8 grid max-w-2xl grid-cols-3 gap-3">
-            {[
-              ["80%+", "manual QA reduction"],
-              ["24/7", "agentic exploration"],
-              ["12 min", "release risk report"]
-            ].map(([value, label]) => (
-              <div key={label} className="rounded-lg border border-border bg-white/[0.04] p-4">
-                <div className="text-xl font-semibold">{value}</div>
-                <div className="mt-1 text-xs leading-5 text-muted-foreground">{label}</div>
-              </div>
+
+          <ul className="mt-10 grid max-w-xl gap-3 sm:grid-cols-3">
+            {CAPABILITIES.map((capability) => (
+              <li
+                key={capability.title}
+                className="rounded-lg border border-border bg-surface-2 p-3.5 transition hover:border-border-strong"
+              >
+                <capability.icon className="size-4 text-primary" aria-hidden />
+                <p className="mt-2.5 text-sm font-medium">{capability.title}</p>
+                <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{capability.detail}</p>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
 
         <div className="relative">
-          <div className="absolute -left-4 top-6 z-10 hidden rounded-lg border border-primary/30 bg-[#07100f]/88 p-3 text-sm shadow-soft backdrop-blur md:block">
-            <div className="flex items-center gap-2 text-primary">
-              <ShieldCheck className="h-4 w-4" />
-              Regression suite passed
+          {/* Describes a capability rather than asserting a specific run happened. */}
+          <div className="absolute -left-4 top-6 z-10 hidden rounded-lg border border-border bg-surface-1/90 p-3 shadow-lg backdrop-blur md:block">
+            <div className="flex items-center gap-2 text-sm font-medium text-primary">
+              <Network className="size-4" aria-hidden />
+              Contract tests from OpenAPI
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">312 tests in 6m 18s</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Success, validation, negative and auth cases per endpoint
+            </p>
           </div>
+
           <Image
             src="/images/qautoai-hero.png"
-            alt="QAutoAI product dashboard with test execution, bug reports, and visual regression"
+            alt="QAutoAI dashboard showing execution trends, coverage and recent activity"
             width={1680}
             height={945}
             priority
-            className="rounded-lg border border-white/10 shadow-soft"
+            className="rounded-xl border border-border shadow-xl"
           />
         </div>
       </div>

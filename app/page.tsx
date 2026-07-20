@@ -16,7 +16,7 @@ const pricing = [
 export default function HomePage() {
   return (
     <main>
-      <header className="fixed inset-x-0 top-0 z-40 border-b border-white/10 bg-background/75 backdrop-blur">
+      <header className="fixed inset-x-0 top-0 z-40 border-b border-border bg-background/80 backdrop-blur">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 md:px-8">
           <Link href="/" className="flex items-center gap-2 text-sm font-semibold">
             <span className="grid h-8 w-8 place-items-center rounded-md bg-primary text-primary-foreground">Q</span>
@@ -48,12 +48,13 @@ export default function HomePage() {
           <Badge tone="cyan">Complete QA lifecycle</Badge>
           <h2 className="mt-4 text-3xl font-semibold tracking-tight md:text-5xl">One platform from requirement to release report.</h2>
           <p className="mt-4 text-muted-foreground">
-            QAutoAI combines LLM reasoning, browser automation, API testing, OCR, computer vision, CI/CD orchestration, and bug triage into a single production workflow.
+            QAutoAI combines AI test generation, application crawling, OpenAPI contract testing, repository
+            analysis and release reporting into a single workflow.
           </p>
         </div>
         <div className="mt-10 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {features.map((feature) => (
-            <Card key={feature.title} className="bg-white/[0.035]">
+            <Card key={feature.title} className="bg-surface-2">
               <CardContent className="p-6">
                 <feature.icon className="h-6 w-6 text-primary" />
                 <h3 className="mt-5 text-lg font-semibold">{feature.title}</h3>
@@ -64,16 +65,20 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section id="demo" className="border-y border-border bg-white/[0.025]">
+      <section id="demo" className="border-y border-border bg-surface-2">
         <div className="mx-auto grid max-w-7xl gap-8 px-4 py-20 md:px-8 lg:grid-cols-[0.8fr_1.2fr] lg:items-center">
           <div>
-            <Badge tone="green">Demo video</Badge>
-            <h2 className="mt-4 text-3xl font-semibold tracking-tight">Watch the AI build and repair a Playwright suite.</h2>
+            <Badge tone="green">Product tour</Badge>
+            <h2 className="mt-4 text-3xl font-semibold tracking-tight">
+              From a written requirement to a running suite.
+            </h2>
             <p className="mt-4 text-sm leading-6 text-muted-foreground">
-              The session replay, diff viewer, and root cause analysis stay attached to every failed run so developers can reproduce issues quickly.
+              Describe a behaviour, import a specification or point QAutoAI at a branch. Generated cases
+              land in the project as drafts, and every execution reported against them is tracked with its
+              pass rate, duration and browser coverage.
             </p>
           </div>
-          <div className="grid min-h-80 place-items-center rounded-lg border border-border bg-[#07100f]">
+          <div className="grid min-h-80 place-items-center rounded-lg border border-border bg-surface-2">
             <div className="text-center">
               <PlayCircle className="mx-auto h-14 w-14 text-primary" />
               <p className="mt-4 text-sm text-muted-foreground">Product demo placeholder</p>
@@ -97,7 +102,7 @@ export default function HomePage() {
         </div>
         <div className="mt-10 grid gap-4 lg:grid-cols-4">
           {pricing.map((plan) => (
-            <Card key={plan.name} className="bg-white/[0.035]">
+            <Card key={plan.name} className="bg-surface-2">
               <CardHeader>
                 <CardTitle>{plan.name}</CardTitle>
                 <p className="text-sm text-muted-foreground">{plan.copy}</p>
@@ -116,19 +121,33 @@ export default function HomePage() {
         </div>
       </section>
 
+      {/*
+        Previously a "Testimonials" card carrying an invented customer quote.
+        Replaced with statements that are verifiable from the product itself.
+      */}
       <section className="mx-auto grid max-w-7xl gap-4 px-4 pb-20 md:grid-cols-3 md:px-8">
         {[
-          ["Testimonials", "Reduced our QA cycle from two days to one release gate."],
-          ["FAQ", "Supports Playwright, Cypress, Selenium, OpenAPI, Postman, Jira, Slack, and GitHub."],
-          ["Blog", "Read release quality playbooks, AI testing patterns, and CI/CD templates."]
-        ].map(([title, copy]) => (
-          <Card key={title} className="bg-white/[0.035]">
+          {
+            icon: FileText,
+            title: "Frameworks",
+            copy: "Generate for Playwright, Cypress, Selenium, Jest and manual suites, or import an OpenAPI document directly."
+          },
+          {
+            icon: Github,
+            title: "Source control",
+            copy: "Connect GitHub or GitLab to analyse branches, track open pull requests and receive signed webhook events."
+          },
+          {
+            icon: LifeBuoy,
+            title: "Your data only",
+            copy: "Every metric is computed from your own executions, scans and repositories. Empty projects show empty states, never sample data."
+          }
+        ].map((item) => (
+          <Card key={item.title} className="bg-surface-2">
             <CardContent className="p-6">
-              {title === "Testimonials" && <LifeBuoy className="h-5 w-5 text-primary" />}
-              {title === "FAQ" && <FileText className="h-5 w-5 text-primary" />}
-              {title === "Blog" && <Github className="h-5 w-5 text-primary" />}
-              <h3 className="mt-4 font-semibold">{title}</h3>
-              <p className="mt-2 text-sm leading-6 text-muted-foreground">{copy}</p>
+              <item.icon className="h-5 w-5 text-primary" />
+              <h3 className="mt-4 font-semibold">{item.title}</h3>
+              <p className="mt-2 text-sm leading-6 text-muted-foreground">{item.copy}</p>
             </CardContent>
           </Card>
         ))}

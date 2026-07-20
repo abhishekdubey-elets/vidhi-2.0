@@ -1,80 +1,50 @@
-import {
-  Activity,
-  Bot,
-  Boxes,
-  Bug,
-  ChartNoAxesCombined,
-  Code2,
-  Eye,
-  FileSearch,
-  GitPullRequest,
-  Globe2,
-  KanbanSquare,
-  LockKeyhole,
-  MessageSquareText,
-  Network,
-  Play,
-  Radar,
-  ShieldCheck,
-  Sparkles,
-  Workflow,
-  Zap
-} from "lucide-react";
+import { Bot, GitBranch, Globe2, LayoutDashboard, Network, ShieldCheck } from "lucide-react";
 
-export const navItems = [
-  { label: "Dashboard", href: "/dashboard", icon: ChartNoAxesCombined },
-  { label: "AI Generator", href: "/generator", icon: Sparkles },
-  { label: "Website Scanner", href: "/scanner", icon: Globe2 },
-  { label: "Executions", href: "/executions", icon: Play },
-  { label: "Visual Regression", href: "/visual-regression", icon: Eye },
-  { label: "API Testing", href: "/api-testing", icon: Network },
-  { label: "Repository Analysis", href: "/repository-analysis", icon: Code2 },
-  { label: "Pull Requests", href: "/pull-requests", icon: GitPullRequest },
-  { label: "Workflow Builder", href: "/workflow", icon: Workflow },
-  { label: "Reports", href: "/reports", icon: FileSearch },
-  { label: "Settings", href: "/settings", icon: KanbanSquare }
-];
-
+/**
+ * Landing-page feature copy.
+ *
+ * Each entry describes a capability that is actually implemented and reachable
+ * in the product today. Claims for things the backend does not do — OCR, Figma
+ * and video ingestion, self-healing selectors, Jira/Slack/Jenkins/S3
+ * integrations — were removed rather than presented as shipped.
+ *
+ * The in-app navigation lives in `data/navigation.ts`.
+ */
 export const features = [
   {
     title: "AI test generation",
-    description: "Turn PRDs, stories, URLs, OpenAPI specs, Figma flows, videos, and screenshots into Playwright, Cypress, Selenium, and manual suites.",
+    description:
+      "Turn a requirement, user story or defect report into functional, regression, smoke, negative and boundary cases for Playwright, Cypress, Selenium, Jest or manual execution.",
     icon: Bot
   },
   {
-    title: "Autonomous explorer",
-    description: "Crawl routes, understand forms, map navigation, discover workflows, and build live coverage maps.",
-    icon: Radar
+    title: "Website scanner",
+    description:
+      "Crawl same-origin pages to map navigation, forms, buttons, dropdowns and workflows, then track coverage against that baseline across scans.",
+    icon: Globe2
   },
   {
-    title: "Self-healing execution",
-    description: "Run parallel browser, API, visual, responsive, and accessibility tests with selector repair and AI triage.",
-    icon: Zap
+    title: "API contract testing",
+    description:
+      "Import an OpenAPI or Swagger document and generate a success path, request validation, negative input and authentication case for every operation.",
+    icon: Network
   },
   {
-    title: "Bug intelligence",
-    description: "Generate reproducible bug reports with logs, screenshots, recordings, root cause hypotheses, and release risk.",
-    icon: Bug
+    title: "Repository analysis",
+    description:
+      "Connect GitHub or GitLab to index a branch's routes, components, API endpoints and existing test files, and track open pull requests.",
+    icon: GitBranch
   },
   {
-    title: "Enterprise workflow",
-    description: "Connect GitHub, GitLab, Jira, Slack, Jenkins, Bitbucket, Azure DevOps, S3, Stripe, and MCP tools.",
-    icon: Boxes
+    title: "Execution and release reporting",
+    description:
+      "Record every run with pass rates, durations and browser coverage, then publish release reports with risk scores and executive summaries.",
+    icon: LayoutDashboard
   },
   {
-    title: "Security and governance",
-    description: "RBAC, audit logs, API keys, usage limits, secrets isolation, security checks, and organization controls.",
+    title: "Organization controls",
+    description:
+      "Role-based access across admin, manager, QA engineer and developer, with encrypted provider credentials and signed inbound webhooks.",
     icon: ShieldCheck
   }
 ];
-
-export const pipelineBlocks = [
-  { title: "Trigger", subtitle: "Pull request opened", icon: GitPullRequest, tone: "cyan" },
-  { title: "Browser", subtitle: "Chrome, Firefox, Safari", icon: Globe2, tone: "green" },
-  { title: "API", subtitle: "OpenAPI contract tests", icon: Code2, tone: "cyan" },
-  { title: "AI", subtitle: "Generate missing cases", icon: Sparkles, tone: "amber" },
-  { title: "Security", subtitle: "XSS, SQLi, headers", icon: LockKeyhole, tone: "red" },
-  { title: "Notify", subtitle: "Slack and Jira report", icon: MessageSquareText, tone: "green" }
-];
-
-export const roles = ["Admin", "Developer", "QA Engineer", "Manager", "Client"];

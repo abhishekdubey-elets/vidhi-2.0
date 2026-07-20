@@ -1,388 +1,633 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import * as React from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
-import { AlertTriangle, CheckCircle2, FileSearch, Github, GitBranch, GitFork, Loader2, Route, Settings2, Trash2 } from "lucide-react";
-import { EmptyState } from "@/components/empty-state";
+import type { Route } from "next";
+import {
+  Building2,
+  CreditCard,
+  Files,
+  KeyRound,
+  Monitor,
+  Moon,
+  Palette,
+  Plug,
+  ScrollText,
+  Shield,
+  Sun,
+  UserRound,
+  Users,
+  Webhook
+} from "lucide-react";
+import { useWorkspace } from "@/components/providers/workspace-provider";
+import { useTheme } from "@/components/providers/theme-provider";
+import { useQuery } from "@/hooks/use-query";
+import { useDataTable } from "@/hooks/use-data-table";
+import { keys, listUsers } from "@/lib/api/endpoints";
+import type { Role, User } from "@/lib/api/types";
+import { DataState, isBlocked } from "@/components/data-state";
 import { PageHeading } from "@/components/page-heading";
+import { EmptyState, NotWiredState } from "@/components/empty-state";
+import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { apiBaseUrl, getStoredAuthSession, persistSelectedProject, readApiError } from "@/lib/auth-client";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { SearchInput } from "@/components/ui/input";
+import { SkeletonList } from "@/components/ui/skeleton";
+import { Table, TableWrap, TBody, TD, TH, THead, TR } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn } from "@/lib/utils";
+import { formatDate, formatNumber, formatRelativeTime, humanizeToken } from "@/lib/format";
 
-type Project = { id: string; name: string };
-type Integration = {
-  id: string;
-  provider: string;
-  enabled: boolean;
-  config: { account_login?: string; avatar_url?: string; scopes?: string[] };
-};
-type GitHubRepository = { id: number; full_name: string; html_url: string; clone_url: string; default_branch: string; private: boolean };
-type AttachedRepository = { id: string; project_id: string; provider: string; url: string; default_branch: string };
-type GitHubBranch = { name: string; protected: boolean };
-type GitHubAppStatus = {
-  configured: boolean;
-  installed: boolean;
-  installation_id?: string | null;
-  account_login?: string | null;
-  account_type?: string | null;
-  webhook_events_received: number;
-  latest_webhook_event?: string | null;
-  latest_webhook_at?: string | null;
-};
-type AnalysisOutput = {
-  summary?: string;
-  repository?: { id: string; url: string; full_name: string; branch: string };
-  tree_truncated?: boolean;
-  counts?: Record<string, number>;
-  routes?: string[];
-  components?: string[];
-  api_endpoints?: Array<{ method: string; path: string; source: string }>;
-  existing_tests?: string[];
-  test_frameworks?: string[];
-  recent_commits?: Array<{ sha: string; message: string; date?: string | null }>;
-  open_pull_requests?: Array<{ number?: number | null; title: string; url?: string | null }>;
-};
-type RepositoryAnalysis = { id: string; output: AnalysisOutput; created_at: string };
-
+/**
+ * Workspace settings.
+ *
+ * Members, roles and appearance are backed by real data. API keys, audit logs,
+ * webhooks, sessions and billing have database tables but no routes exposing
+ * them, so those panels state the missing endpoint instead of rendering a
+ * convincing but empty management screen.
+ */
 export default function SettingsPage() {
-  return (
-    <Suspense fallback={<Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading organization settings...</CardContent></Card>}>
-      <SettingsPageContent />
-    </Suspense>
-  );
-}
+  const { authenticated, user, role, projects, isLoading } = useWorkspace();
 
-function SettingsPageContent() {
-  const searchParams = useSearchParams();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [projectId, setProjectId] = useState("");
-  const [github, setGithub] = useState<Integration | null>(null);
-  const [githubApp, setGithubApp] = useState<GitHubAppStatus | null>(null);
-  const [githubRepositories, setGithubRepositories] = useState<GitHubRepository[]>([]);
-  const [attachedRepositories, setAttachedRepositories] = useState<AttachedRepository[]>([]);
-  const [repositoryName, setRepositoryName] = useState("");
-  const [analysisRepositoryId, setAnalysisRepositoryId] = useState("");
-  const [analysisBranch, setAnalysisBranch] = useState("");
-  const [branches, setBranches] = useState<GitHubBranch[]>([]);
-  const [analysis, setAnalysis] = useState<RepositoryAnalysis | null>(null);
-  const [generatingTests, setGeneratingTests] = useState(true);
-  const [loading, setLoading] = useState(true);
-  const [connecting, setConnecting] = useState(false);
-  const [installingGitHubApp, setInstallingGitHubApp] = useState(false);
-  const [attaching, setAttaching] = useState(false);
-  const [analyzing, setAnalyzing] = useState(false);
-  const [deletingProject, setDeletingProject] = useState(false);
-  const [detachingRepositoryId, setDetachingRepositoryId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const users = useQuery<User[]>(keys.users(), listUsers, { enabled: authenticated });
 
-  const authHeaders = useCallback(() => {
-    const { accessToken, organizationId } = getStoredAuthSession();
-    if (!accessToken || !organizationId) return null;
-    return { accept: "application/json", authorization: `Bearer ${accessToken}`, "x-qautoai-organization-id": organizationId };
-  }, []);
+  const blockedProps = {
+    authenticated,
+    error: users.error,
+    onRetry: users.refetch,
+    entity: "settings"
+  };
+  const blocked = isBlocked(blockedProps);
 
-  const loadAttachedRepositories = useCallback(async (selectedProjectId: string, headers: Record<string, string>) => {
-    const response = await fetch(`${apiBaseUrl}/projects/${selectedProjectId}/repositories`, { headers });
-    if (!response.ok) throw new Error(await readApiError(response));
-    const repositories = (await response.json()) as AttachedRepository[];
-    setAttachedRepositories(repositories);
-    return repositories;
-  }, []);
-
-  const loadGitHubRepositories = useCallback(async (headers: Record<string, string>) => {
-    const response = await fetch(`${apiBaseUrl}/integrations/github/repositories`, { headers });
-    if (!response.ok) throw new Error(await readApiError(response));
-    const repositories = (await response.json()) as GitHubRepository[];
-    setGithubRepositories(repositories);
-    setRepositoryName((current) => current || repositories[0]?.full_name || "");
-  }, []);
-
-  const selectAnalysisRepository = useCallback(async (repository: AttachedRepository) => {
-    const headers = authHeaders();
-    if (!headers || !projectId) return;
-    setAnalysisRepositoryId(repository.id);
-    setAnalysisBranch(repository.default_branch);
-    setAnalysis(null);
-    setError(null);
-    try {
-      const [branchesResponse, analysisResponse] = await Promise.all([
-        fetch(`${apiBaseUrl}/projects/${projectId}/repositories/${repository.id}/github/branches`, { headers }),
-        fetch(`${apiBaseUrl}/projects/${projectId}/repositories/${repository.id}/analysis`, { headers })
-      ]);
-      if (!branchesResponse.ok) throw new Error(await readApiError(branchesResponse));
-      if (!analysisResponse.ok) throw new Error(await readApiError(analysisResponse));
-      const availableBranches = (await branchesResponse.json()) as GitHubBranch[];
-      const latest = (await analysisResponse.json()) as { analysis: RepositoryAnalysis | null };
-      setBranches(availableBranches);
-      setAnalysisBranch((current) => availableBranches.some((branch) => branch.name === current) ? current : repository.default_branch);
-      setAnalysis(latest.analysis);
-    } catch (analysisError) {
-      setError(analysisError instanceof Error ? analysisError.message : "Unable to load repository analysis options.");
-    }
-  }, [authHeaders, projectId]);
-
-  useEffect(() => {
-    const callbackResult = searchParams.get("github");
-    if (callbackResult === "connected") setSuccess("GitHub connected successfully. Select a repository to attach it to a project.");
-    if (callbackResult === "app-connected") setSuccess("GitHub App installed successfully. Select an allowed repository to attach it to a project.");
-    if (callbackResult === "error") setError(searchParams.get("message") || "GitHub connection was not completed.");
-  }, [searchParams]);
-
-  useEffect(() => {
-    async function load() {
-      const headers = authHeaders();
-      if (!headers) {
-        setError("Log in or sign up to manage integrations.");
-        setLoading(false);
-        return;
-      }
-      try {
-        const [projectsResponse, integrationsResponse, githubAppResponse] = await Promise.all([
-          fetch(`${apiBaseUrl}/projects`, { headers }),
-          fetch(`${apiBaseUrl}/integrations`, { headers }),
-          fetch(`${apiBaseUrl}/integrations/github-app/status`, { headers })
-        ]);
-        if (!projectsResponse.ok) throw new Error(await readApiError(projectsResponse));
-        if (!integrationsResponse.ok) throw new Error(await readApiError(integrationsResponse));
-        if (!githubAppResponse.ok) throw new Error(await readApiError(githubAppResponse));
-        const availableProjects = (await projectsResponse.json()) as Project[];
-        const integrations = (await integrationsResponse.json()) as Integration[];
-        const appStatus = (await githubAppResponse.json()) as GitHubAppStatus;
-        const selectedProjectId = localStorage.getItem("qautoai.projectId");
-        const selectedProject = availableProjects.find((project) => project.id === selectedProjectId) ?? availableProjects[0];
-        const githubIntegration = integrations.find((integration) => integration.provider === "github" && integration.enabled) ?? null;
-        setProjects(availableProjects);
-        setGithub(githubIntegration);
-        setGithubApp(appStatus);
-        if (selectedProject) {
-          setProjectId(selectedProject.id);
-          persistSelectedProject(selectedProject.id);
-          await loadAttachedRepositories(selectedProject.id, headers);
-        }
-        if (githubIntegration || appStatus.installed) await loadGitHubRepositories(headers);
-      } catch (loadError) {
-        setError(loadError instanceof Error ? loadError.message : "Unable to load integration settings.");
-      } finally {
-        setLoading(false);
-      }
-    }
-    void load();
-  }, [authHeaders, loadAttachedRepositories, loadGitHubRepositories]);
-
-  async function selectProject(nextProjectId: string) {
-    const headers = authHeaders();
-    if (!headers) return;
-      setProjectId(nextProjectId);
-      persistSelectedProject(nextProjectId);
-      setError(null);
-      setAnalysisRepositoryId("");
-      setAnalysis(null);
-      setBranches([]);
-      try {
-      await loadAttachedRepositories(nextProjectId, headers);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Unable to load project repositories.");
-    }
-  }
-
-  async function connectGitHub() {
-    const headers = authHeaders();
-    if (!headers) {
-      setError("Log in or sign up to connect GitHub.");
-      return;
-    }
-    setConnecting(true);
-    setError(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/integrations/github/authorize`, { headers });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const { authorization_url } = (await response.json()) as { authorization_url: string };
-      window.location.assign(authorization_url);
-    } catch (connectError) {
-      setError(connectError instanceof Error ? connectError.message : "Unable to start GitHub authorization.");
-      setConnecting(false);
-    }
-  }
-
-  async function installGitHubApp() {
-    const headers = authHeaders();
-    if (!headers) {
-      setError("Log in or sign up to install the GitHub App.");
-      return;
-    }
-    setInstallingGitHubApp(true);
-    setError(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/integrations/github-app/installation-url`, { method: "POST", headers });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const { installation_url } = (await response.json()) as { installation_url: string };
-      window.location.assign(installation_url);
-    } catch (installationError) {
-      setError(installationError instanceof Error ? installationError.message : "Unable to start GitHub App installation.");
-      setInstallingGitHubApp(false);
-    }
-  }
-
-  async function attachRepository() {
-    const headers = authHeaders();
-    if (!headers || !projectId || !repositoryName) return;
-    setAttaching(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/projects/${projectId}/repositories/github`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ provider: "github", full_name: repositoryName })
-      });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const attachedRepository = (await response.json()) as AttachedRepository;
-      await loadAttachedRepositories(projectId, headers);
-      await selectAnalysisRepository(attachedRepository);
-      setSuccess(`${repositoryName} is attached to the selected project.`);
-    } catch (attachError) {
-      setError(attachError instanceof Error ? attachError.message : "Unable to attach this repository.");
-    } finally {
-      setAttaching(false);
-    }
-  }
-
-  async function deleteSelectedProject() {
-    const headers = authHeaders();
-    const project = projects.find((item) => item.id === projectId);
-    if (!headers || !project || !window.confirm(`Delete ${project.name}? This permanently removes its QA data and attached repositories.`)) return;
-    setDeletingProject(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/projects/${project.id}`, { method: "DELETE", headers });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const remainingProjects = projects.filter((item) => item.id !== project.id);
-      setProjects(remainingProjects);
-      setAttachedRepositories([]);
-      setAnalysisRepositoryId("");
-      setAnalysisBranch("");
-      setBranches([]);
-      setAnalysis(null);
-      if (remainingProjects[0]) {
-        setProjectId(remainingProjects[0].id);
-        persistSelectedProject(remainingProjects[0].id);
-        await loadAttachedRepositories(remainingProjects[0].id, headers);
-      } else {
-        setProjectId("");
-        localStorage.removeItem("qautoai.projectId");
-      }
-      setSuccess(`${project.name} was deleted.`);
-    } catch (deletionError) {
-      setError(deletionError instanceof Error ? deletionError.message : "Unable to delete this project.");
-    } finally {
-      setDeletingProject(false);
-    }
-  }
-
-  async function detachRepository(repository: AttachedRepository) {
-    const headers = authHeaders();
-    if (!headers || !projectId || !window.confirm(`Detach ${repository.url} from this project? The GitHub repository will not be deleted.`)) return;
-    setDetachingRepositoryId(repository.id);
-    setError(null);
-    setSuccess(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/projects/${projectId}/repositories/${repository.id}`, { method: "DELETE", headers });
-      if (!response.ok) throw new Error(await readApiError(response));
-      setAttachedRepositories((current) => current.filter((item) => item.id !== repository.id));
-      if (analysisRepositoryId === repository.id) {
-        setAnalysisRepositoryId("");
-        setAnalysisBranch("");
-        setBranches([]);
-        setAnalysis(null);
-      }
-      setSuccess(`${repository.url} was detached from this project.`);
-    } catch (detachmentError) {
-      setError(detachmentError instanceof Error ? detachmentError.message : "Unable to detach this repository.");
-    } finally {
-      setDetachingRepositoryId(null);
-    }
-  }
-
-  async function runAnalysis() {
-    const headers = authHeaders();
-    if (!headers || !projectId || !analysisRepositoryId || !analysisBranch) return;
-    setAnalyzing(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/projects/${projectId}/repositories/${analysisRepositoryId}/analysis`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ branch: analysisBranch, generate_test_cases: generatingTests })
-      });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const result = (await response.json()) as { analysis: RepositoryAnalysis; created_test_cases: Array<{ id: string }> };
-      setAnalysis(result.analysis);
-      setSuccess(
-        generatingTests
-          ? `Repository indexed. ${result.created_test_cases.length} new draft test cases were created.`
-          : "Repository indexed. Draft test generation was not requested."
-      );
-    } catch (analysisError) {
-      setError(analysisError instanceof Error ? analysisError.message : "Unable to analyze this repository.");
-    } finally {
-      setAnalyzing(false);
-    }
+  if (blocked && !isLoading) {
+    return (
+      <>
+        <PageHeading eyebrow="Workspace" title="Settings" description="Organization and account settings." />
+        <DataState {...blockedProps} />
+      </>
+    );
   }
 
   return (
     <>
-      <PageHeading eyebrow="Organization settings" title="Connect source control to your QA project." description="Install the QAutoAI GitHub App to grant selected repository access and deliver provider events automatically. The OAuth option remains available for existing manual connections." />
-      {error && <div className="mb-4 flex items-start gap-3 rounded-lg border border-red-400/25 bg-red-400/10 p-4 text-sm text-red-100"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}
-      {success && <div className="mb-4 flex items-start gap-3 rounded-lg border border-primary/25 bg-primary/10 p-4 text-sm text-primary"><CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />{success}</div>}
-      {loading ? <Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading organization settings...</CardContent></Card> : <>
-        <div className="grid gap-4 xl:grid-cols-[0.9fr_1.1fr]">
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between"><CardTitle>GitHub</CardTitle><Badge tone={githubApp?.installed || github ? "green" : "neutral"}>{githubApp?.installed ? "App installed" : github ? "OAuth connected" : "Not connected"}</Badge></CardHeader>
-            <CardContent>
-              <div className="space-y-4">
-                {githubApp?.installed ? <div className="flex items-center gap-3"><Github className="h-5 w-5 text-primary" /><div><p className="text-sm font-medium">GitHub App installed for {githubApp.account_login ?? "your GitHub account"}</p><p className="text-xs text-muted-foreground">{githubApp.webhook_events_received} verified webhook event{githubApp.webhook_events_received === 1 ? "" : "s"} received{githubApp.latest_webhook_event ? `. Latest: ${githubApp.latest_webhook_event}` : "."}</p></div></div> : <div><p className="text-sm leading-6 text-muted-foreground">Install the QAutoAI GitHub App, choose the repositories it can access, and let GitHub deliver signed events to QAutoAI.</p><Button className="mt-4" onClick={installGitHubApp} disabled={installingGitHubApp || !githubApp?.configured}>{installingGitHubApp ? <Loader2 className="h-4 w-4 animate-spin" /> : <Github className="h-4 w-4" />}{githubApp?.configured ? "Install GitHub App" : "GitHub App unavailable"}</Button>{githubApp && !githubApp.configured && <p className="mt-2 text-xs text-muted-foreground">A QAutoAI administrator must configure the GitHub App server credentials before installation is available.</p>}</div>}
-                {github ? <div className="border-t border-border pt-4"><p className="text-xs text-muted-foreground">OAuth fallback connected as {github.config.account_login ?? "GitHub account"}. Credentials are encrypted on the QAutoAI API server.</p><Button className="mt-3" variant="secondary" onClick={connectGitHub} disabled={connecting}>{connecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Settings2 className="h-4 w-4" />}Reconnect OAuth</Button></div> : <Button variant="secondary" onClick={connectGitHub} disabled={connecting}>{connecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Settings2 className="h-4 w-4" />}Connect with OAuth</Button>}
-              </div>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between gap-3"><CardTitle>Repository attachment</CardTitle>{projectId && <Button variant="danger" size="sm" onClick={() => void deleteSelectedProject()} disabled={deletingProject}>{deletingProject ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}{deletingProject ? "Deleting" : "Delete project"}</Button>}</CardHeader>
-            <CardContent className="space-y-3">
-              {projects.length === 0 ? <EmptyState title="No project available" description="Create a project from the website scanner or API testing screen before attaching a repository." /> : !github && !githubApp?.installed ? <p className="text-sm leading-6 text-muted-foreground">Install the GitHub App or connect GitHub OAuth before selecting a repository.</p> : <><select value={projectId} onChange={(event) => void selectProject(event.target.value)} aria-label="Project" className="h-10 w-full rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><div className="grid gap-3 md:grid-cols-[1fr_auto]"><select value={repositoryName} onChange={(event) => setRepositoryName(event.target.value)} aria-label="GitHub repository" className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">{githubRepositories.length === 0 ? <option value="">No accessible repositories</option> : githubRepositories.map((repository) => <option key={repository.id} value={repository.full_name}>{repository.full_name}{repository.private ? " (private)" : ""}</option>)}</select><Button onClick={attachRepository} disabled={attaching || !repositoryName}>{attaching ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitFork className="h-4 w-4" />}Attach repository</Button></div></>}
-            </CardContent>
-          </Card>
-        </div>
-        <Card className="mt-4">
-          <CardHeader className="flex flex-row items-center justify-between"><CardTitle>GitLab</CardTitle><Badge tone="neutral">Coming soon</Badge></CardHeader>
-          <CardContent><p className="text-sm leading-6 text-muted-foreground">GitLab organization connection and repository selection will be enabled here after the provider rollout is opened to customers.</p></CardContent>
-        </Card>
-        <Card className="mt-4"><CardHeader><CardTitle>Attached repositories</CardTitle></CardHeader><CardContent>{!projectId ? <p className="text-sm text-muted-foreground">Select a project to view its repositories.</p> : attachedRepositories.length === 0 ? <p className="text-sm text-muted-foreground">No repository is attached to this project.</p> : <div className="space-y-3">{attachedRepositories.map((repository) => <div key={repository.id} className="flex flex-col justify-between gap-3 rounded-md border border-border bg-white/[0.03] p-3 md:flex-row md:items-center"><div className="min-w-0"><p className="break-all text-sm font-medium">{repository.url}</p><p className="mt-1 text-xs text-muted-foreground">Default branch: {repository.default_branch}</p></div><div className="flex items-center gap-2"><Badge tone="green">{repository.provider}</Badge><Link href="/repository-analysis" className="inline-flex h-8 shrink-0 items-center justify-center gap-2 rounded-md border border-border bg-white/[0.04] px-3 text-xs font-medium text-foreground transition hover:bg-white/[0.08]"><FileSearch className="h-4 w-4" />Analyze</Link><Button variant="danger" size="sm" onClick={() => void detachRepository(repository)} disabled={detachingRepositoryId === repository.id}>{detachingRepositoryId === repository.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}Detach</Button></div></div>)}</div>}</CardContent></Card>
-        {/* Repository analysis moved to /repository-analysis.
-        <Card className="mt-4">
-          <CardHeader className="flex flex-row items-center justify-between"><CardTitle>Repository analysis</CardTitle>{analysis?.output.repository ? <Badge tone="green">Persisted</Badge> : <Badge tone="neutral">Not indexed</Badge>}</CardHeader>
-          <CardContent className="space-y-4">
-            {attachedRepositories.length === 0 ? <p className="text-sm text-muted-foreground">Attach a GitHub repository to start source indexing.</p> : <>
-              <div className="grid gap-3 lg:grid-cols-[1fr_220px_auto]">
-                <select value={analysisRepositoryId} onChange={(event) => { const repository = attachedRepositories.find((item) => item.id === event.target.value); if (repository) void selectAnalysisRepository(repository); }} aria-label="Repository to analyze" className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20"><option value="">Select attached repository</option>{attachedRepositories.map((repository) => <option key={repository.id} value={repository.id}>{repository.url}</option>)}</select>
-                <select value={analysisBranch} onChange={(event) => setAnalysisBranch(event.target.value)} disabled={!analysisRepositoryId} aria-label="Repository branch" className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20"><option value="">Select branch</option>{branches.map((branch) => <option key={branch.name} value={branch.name}>{branch.name}{branch.protected ? " (protected)" : ""}</option>)}</select>
-                <Button onClick={runAnalysis} disabled={analyzing || !analysisRepositoryId || !analysisBranch}>{analyzing ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitBranch className="h-4 w-4" />}{analyzing ? "Indexing" : "Index repository"}</Button>
-              </div>
-              <label className="flex items-center gap-3 text-sm text-muted-foreground"><input type="checkbox" checked={generatingTests} onChange={(event) => setGeneratingTests(event.target.checked)} className="h-4 w-4 accent-teal-400" />Create new deduplicated draft test cases from detected routes and API endpoints</label>
-              {!analysisRepositoryId ? <EmptyState title="Select a repository" description="Choose an attached GitHub repository to load branches and inspect its most recent persisted analysis." /> : !analysis ? <EmptyState title="No repository analysis yet" description="Index the selected branch to persist detected source structure, change context, and draft test cases." /> : <>
-                <div className="rounded-md border border-border bg-white/[0.03] p-4"><p className="text-sm leading-6 text-muted-foreground">{analysis.output.summary ?? "Repository analysis completed."}</p>{analysis.output.tree_truncated && <p className="mt-2 text-xs text-amber-100">GitHub truncated the recursive tree response; counts reflect the available tree entries.</p>}</div>
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{Object.entries(analysis.output.counts ?? {}).map(([label, value]) => <div key={label} className="rounded-md border border-border bg-white/[0.03] p-3"><p className="text-2xl font-semibold">{value}</p><p className="mt-1 text-xs text-muted-foreground">{label.replace(/_/g, " ")}</p></div>)}</div>
-                <div className="grid gap-4 xl:grid-cols-2"><div className="rounded-md border border-border bg-white/[0.03] p-4"><div className="flex items-center gap-2"><Route className="h-4 w-4 text-primary" /><h3 className="text-sm font-medium">Detected routes</h3></div>{analysis.output.routes?.length ? <div className="mt-3 flex flex-wrap gap-2">{analysis.output.routes.map((route) => <Badge key={route} tone="cyan">{route}</Badge>)}</div> : <p className="mt-3 text-sm text-muted-foreground">No application routes were detected.</p>}</div><div className="rounded-md border border-border bg-white/[0.03] p-4"><div className="flex items-center gap-2"><GitFork className="h-4 w-4 text-primary" /><h3 className="text-sm font-medium">Detected API endpoints</h3></div>{analysis.output.api_endpoints?.length ? <div className="mt-3 space-y-2">{analysis.output.api_endpoints.map((endpoint) => <p key={`${endpoint.method}-${endpoint.path}-${endpoint.source}`} className="break-all text-sm text-muted-foreground"><span className="font-medium text-foreground">{endpoint.method}</span> {endpoint.path}</p>)}</div> : <p className="mt-3 text-sm text-muted-foreground">No API endpoints were detected from indexed source files.</p>}</div></div>
-                <div className="grid gap-4 xl:grid-cols-3"><div className="rounded-md border border-border bg-white/[0.03] p-4"><h3 className="text-sm font-medium">Existing tests</h3><p className="mt-2 text-sm text-muted-foreground">{analysis.output.existing_tests?.length ? analysis.output.existing_tests.join(", ") : "No test files detected."}</p><p className="mt-3 text-xs text-muted-foreground">Frameworks: {analysis.output.test_frameworks?.length ? analysis.output.test_frameworks.join(", ") : "none detected"}</p></div><div className="rounded-md border border-border bg-white/[0.03] p-4"><h3 className="text-sm font-medium">Recent commits</h3>{analysis.output.recent_commits?.length ? <div className="mt-2 space-y-2">{analysis.output.recent_commits.slice(0, 5).map((commit) => <p key={commit.sha} className="text-sm text-muted-foreground"><span className="font-mono text-xs text-primary">{commit.sha}</span> {commit.message}</p>)}</div> : <p className="mt-2 text-sm text-muted-foreground">No commits returned.</p>}</div><div className="rounded-md border border-border bg-white/[0.03] p-4"><h3 className="text-sm font-medium">Open pull requests</h3>{analysis.output.open_pull_requests?.length ? <div className="mt-2 space-y-2">{analysis.output.open_pull_requests.slice(0, 5).map((pullRequest) => <p key={pullRequest.number ?? pullRequest.title} className="text-sm text-muted-foreground">#{pullRequest.number ?? "-"} {pullRequest.title}</p>)}</div> : <p className="mt-2 text-sm text-muted-foreground">No open pull requests returned.</p>}</div></div>
-              </>}
-            </>}
-          </CardContent>
-        </Card> */}
-      </>}
+      <PageHeading
+        eyebrow="Workspace"
+        title="Settings"
+        description="Organization details, team membership, roles and appearance."
+        meta={
+          user ? (
+            <>
+              <Badge tone="primary" size="sm">
+                {humanizeToken(role ?? "member")}
+              </Badge>
+              <span className="text-2xs text-subtle-foreground">
+                Signed in as {user.email}
+              </span>
+            </>
+          ) : null
+        }
+      />
+
+      <Tabs defaultValue="workspace">
+        <TabsList>
+          <TabsTrigger value="workspace">
+            <Building2 />
+            Workspace
+          </TabsTrigger>
+          <TabsTrigger value="members" count={users.data?.length}>
+            <Users />
+            Members
+          </TabsTrigger>
+          <TabsTrigger value="roles">
+            <Shield />
+            Roles
+          </TabsTrigger>
+          <TabsTrigger value="appearance">
+            <Palette />
+            Appearance
+          </TabsTrigger>
+          <TabsTrigger value="security">
+            <KeyRound />
+            Security
+          </TabsTrigger>
+          <TabsTrigger value="billing">
+            <CreditCard />
+            Billing
+          </TabsTrigger>
+        </TabsList>
+
+        {/* Workspace */}
+        <TabsContent value="workspace" className="mt-4">
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle>Organization</CardTitle>
+                <CardDescription>
+                  Set at signup. The API has no update route for organizations, so these are read-only.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="mb-4 flex items-center gap-3">
+                  <Avatar name={user?.organizationName} size="xl" square />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold">{user?.organizationName ?? "—"}</p>
+                    <p className="text-2xs text-subtle-foreground">
+                      {formatNumber(projects.length)} {projects.length === 1 ? "project" : "projects"}
+                    </p>
+                  </div>
+                </div>
+
+                <dl className="divide-y divide-border rounded-lg border border-border">
+                  <DetailRow label="Name" value={user?.organizationName ?? "—"} />
+                  <DetailRow
+                    label="Slug"
+                    value={
+                      user?.organizationSlug ? (
+                        <code className="font-mono text-xs">{user.organizationSlug}</code>
+                      ) : (
+                        "—"
+                      )
+                    }
+                  />
+                  <DetailRow
+                    label="Plan"
+                    value={
+                      <Badge tone="primary" size="sm">
+                        {humanizeToken(user?.organizationPlan ?? "free")}
+                      </Badge>
+                    }
+                  />
+                  <DetailRow label="Your role" value={humanizeToken(role ?? "member")} />
+                </dl>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Your account</CardTitle>
+                <CardDescription>Details from your authenticated session.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="mb-4 flex items-center gap-3">
+                  <Avatar name={user?.name || user?.email} size="xl" />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold">{user?.name || user?.email || "—"}</p>
+                    <p className="truncate text-2xs text-subtle-foreground">{user?.email}</p>
+                  </div>
+                </div>
+
+                <dl className="divide-y divide-border rounded-lg border border-border">
+                  <DetailRow label="Name" value={user?.name || "Not set"} />
+                  <DetailRow label="Email" value={user?.email ?? "—"} />
+                  <DetailRow label="Role" value={humanizeToken(role ?? "member")} />
+                </dl>
+
+                <p className="mt-3 text-2xs leading-4 text-subtle-foreground">
+                  Profile editing and password changes are not exposed by the API — there is no update
+                  route for users.
+                </p>
+              </CardContent>
+            </Card>
+
+            <Card className="lg:col-span-2">
+              <CardHeader
+                action={
+                  <Link
+                    href={"/integrations" as Route}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2.5 text-xs font-medium transition hover:bg-surface-3"
+                  >
+                    <Plug className="size-3.5" />
+                    Manage
+                  </Link>
+                }
+              >
+                <CardTitle>Integrations</CardTitle>
+                <CardDescription>
+                  Source-control connections moved to their own screen.
+                </CardDescription>
+              </CardHeader>
+            </Card>
+          </div>
+        </TabsContent>
+
+        {/* Members */}
+        <TabsContent value="members" className="mt-4">
+          <MembersPanel users={users.data ?? []} loading={users.isLoading} currentEmail={user?.email} />
+        </TabsContent>
+
+        {/* Roles */}
+        <TabsContent value="roles" className="mt-4">
+          <RolesPanel currentRole={role} />
+        </TabsContent>
+
+        {/* Appearance */}
+        <TabsContent value="appearance" className="mt-4">
+          <AppearancePanel />
+        </TabsContent>
+
+        {/* Security */}
+        <TabsContent value="security" className="mt-4">
+          <div className="grid gap-4 lg:grid-cols-2">
+            <NotWiredState
+              title="API keys"
+              description="The api_keys table exists in the database, but no route creates, lists or revokes keys. Programmatic access currently uses the JWT issued at login."
+              requirement="Needs: GET/POST/DELETE /api-keys"
+            />
+            <NotWiredState
+              title="Audit log"
+              description="A logs table is defined but nothing reads from it. Once an endpoint exposes it, role changes, connections and deletions will be listed here."
+              requirement="Needs: GET /logs"
+            />
+            <NotWiredState
+              title="Active sessions"
+              description="Sessions are stateless JWTs with an expiry claim; the backend keeps no session registry, so there is nothing to list or revoke."
+              requirement="Needs: session store + GET/DELETE /sessions"
+            />
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Webhook className="size-4 text-muted-foreground" />
+                  Webhooks
+                </CardTitle>
+                <CardDescription>Inbound provider events.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <p className="text-xs leading-5 text-muted-foreground">
+                  QAutoAI receives signed webhooks from GitHub and GitLab at{" "}
+                  <code className="rounded bg-surface-3 px-1 py-0.5 font-mono text-2xs">
+                    /webhooks/github
+                  </code>{" "}
+                  and{" "}
+                  <code className="rounded bg-surface-3 px-1 py-0.5 font-mono text-2xs">
+                    /webhooks/gitlab
+                  </code>
+                  . Deliveries are stored and de-duplicated, and the received count is shown on the
+                  Integrations screen.
+                </p>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  Outbound webhooks and a per-delivery log are not available — no route lists individual
+                  deliveries.
+                </p>
+                <Link
+                  href={"/integrations" as Route}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2.5 text-xs font-medium transition hover:bg-surface-3"
+                >
+                  <Plug className="size-3.5" />
+                  View delivery counts
+                </Link>
+              </CardContent>
+            </Card>
+          </div>
+        </TabsContent>
+
+        {/* Billing */}
+        <TabsContent value="billing" className="mt-4">
+          <div className="grid gap-4 lg:grid-cols-3">
+            <Card>
+              <CardHeader>
+                <CardTitle>Current plan</CardTitle>
+                <CardDescription>From your organization record.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold tracking-tight">
+                  {humanizeToken(user?.organizationPlan ?? "free")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  This is the plan value stored on the organization. Usage limits are not enforced by the
+                  API.
+                </p>
+                <Link
+                  href={"/pricing" as Route}
+                  className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2.5 text-xs font-medium transition hover:bg-surface-3"
+                >
+                  <Files className="size-3.5" />
+                  Compare plans
+                </Link>
+              </CardContent>
+            </Card>
+
+            <NotWiredState
+              className="lg:col-span-2"
+              title="Usage and invoices"
+              description="Subscriptions and invoices have database tables with Stripe identifier columns, but no route exposes them and no payment provider is wired up. Rather than show a plausible-looking usage meter, this panel stays empty until billing is connected."
+              requirement="Needs: GET /subscriptions · GET /invoices · Stripe webhook"
+            />
+          </div>
+        </TabsContent>
+      </Tabs>
     </>
+  );
+}
+
+function DetailRow({ label, value }: { label: string; value: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-4 px-3 py-2.5">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 truncate text-right text-xs font-medium">{value}</dd>
+    </div>
+  );
+}
+
+function MembersPanel({
+  users,
+  loading,
+  currentEmail
+}: {
+  users: User[];
+  loading: boolean;
+  currentEmail?: string;
+}) {
+  const table = useDataTable<User, "email" | "created_at">({
+    rows: users,
+    getRowId: (row) => row.id,
+    searchFields: (row) => [row.email, row.name],
+    sortAccessors: {
+      email: (row) => row.email,
+      created_at: (row) => new Date(row.created_at).getTime()
+    },
+    initialSort: { key: "created_at", direction: "desc" },
+    pageSize: 50
+  });
+
+  if (loading) return <SkeletonList rows={4} />;
+
+  return (
+    <Card className="overflow-hidden">
+      <CardHeader
+        action={
+          <Badge tone="neutral" size="sm">
+            {formatNumber(users.length)}
+          </Badge>
+        }
+      >
+        <CardTitle>Team members</CardTitle>
+        <CardDescription>Everyone with a membership in this organization.</CardDescription>
+      </CardHeader>
+
+      <div className="border-b border-border p-3">
+        <div className="max-w-xs">
+          <SearchInput
+            value={table.search}
+            onChange={(event) => table.setSearch(event.target.value)}
+            onClear={() => table.setSearch("")}
+            placeholder="Search members…"
+          />
+        </div>
+      </div>
+
+      {users.length === 0 ? (
+        <EmptyState
+          bordered={false}
+          compact
+          kind="empty"
+          icon={UserRound}
+          title="No members returned"
+          description="The organization has no listed members."
+        />
+      ) : table.rows.length === 0 ? (
+        <EmptyState
+          bordered={false}
+          compact
+          kind="search"
+          title="No members match"
+          description="Try a different name or email."
+        />
+      ) : (
+        <TableWrap>
+          <Table>
+            <THead>
+              <TR className="hover:bg-transparent">
+                <TH>Member</TH>
+                <TH>Status</TH>
+                <TH className="text-right">Joined</TH>
+              </TR>
+            </THead>
+            <TBody>
+              {table.rows.map((member) => (
+                <TR key={member.id}>
+                  <TD>
+                    <div className="flex items-center gap-2.5">
+                      <Avatar name={member.name || member.email} src={member.avatar_url} size="md" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-medium">
+                            {member.name || member.email.split("@")[0]}
+                          </span>
+                          {member.email === currentEmail ? (
+                            <Badge tone="primary" size="sm">
+                              You
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <span className="block truncate text-2xs text-subtle-foreground">
+                          {member.email}
+                        </span>
+                      </div>
+                    </div>
+                  </TD>
+                  <TD>
+                    <Badge tone={member.disabled ? "neutral" : "success"} size="sm">
+                      {member.disabled ? "Disabled" : "Active"}
+                    </Badge>
+                  </TD>
+                  <TD className="text-right">
+                    <span className="text-xs text-muted-foreground" title={formatDate(member.created_at)}>
+                      {formatRelativeTime(member.created_at)}
+                    </span>
+                  </TD>
+                </TR>
+              ))}
+            </TBody>
+          </Table>
+        </TableWrap>
+      )}
+
+      <div className="border-t border-border px-4 py-3">
+        <p className="text-2xs leading-4 text-subtle-foreground">
+          Per-member roles are not returned by <code className="font-mono">GET /users</code>, and there is
+          no invite or role-change route. New members join by signing up against this organization.
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+/**
+ * The permission matrix below is not decorative — it mirrors the
+ * `require_roles` guards actually enforced on the backend routes.
+ */
+const ROLE_MATRIX: { role: Role; label: string; description: string; can: string[]; cannot: string[] }[] = [
+  {
+    role: "admin",
+    label: "Admin",
+    description: "Full access. Signup always creates the first user as an admin.",
+    can: [
+      "Connect and reconnect providers",
+      "Create and delete projects",
+      "Create pipelines and release reports",
+      "Generate tests, scan sites, import specs"
+    ],
+    cannot: []
+  },
+  {
+    role: "manager",
+    label: "Manager",
+    description: "Everything an admin can do across projects and integrations.",
+    can: [
+      "Connect and reconnect providers",
+      "Create and delete projects",
+      "Create pipelines and release reports",
+      "Generate tests, scan sites, import specs"
+    ],
+    cannot: []
+  },
+  {
+    role: "qa_engineer",
+    label: "QA engineer",
+    description: "Full authoring access without organization-level control.",
+    can: [
+      "Create pipelines and release reports",
+      "Generate tests, scan sites, import specs",
+      "Create projects, executions and bug reports"
+    ],
+    cannot: ["Connect providers", "Delete projects"]
+  },
+  {
+    role: "developer",
+    label: "Developer",
+    description: "Can author and run tests, but not publish pipelines or reports.",
+    can: [
+      "Generate tests, scan sites, import specs",
+      "Create projects, executions and bug reports",
+      "Attach and detach repositories"
+    ],
+    cannot: ["Connect providers", "Delete projects", "Create pipelines or release reports"]
+  }
+];
+
+function RolesPanel({ currentRole }: { currentRole: Role | null }) {
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-4 sm:grid-cols-2">
+        {ROLE_MATRIX.map((entry) => (
+          <Card
+            key={entry.role}
+            className={cn("p-4", entry.role === currentRole && "ring-1 ring-primary/40")}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">{entry.label}</h3>
+              {entry.role === currentRole ? (
+                <Badge tone="primary" size="sm">
+                  Your role
+                </Badge>
+              ) : null}
+            </div>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">{entry.description}</p>
+
+            <ul className="mt-3 space-y-1.5">
+              {entry.can.map((permission) => (
+                <li key={permission} className="flex items-start gap-2 text-2xs">
+                  <span className="mt-0.5 text-success" aria-hidden>
+                    ✓
+                  </span>
+                  <span className="text-muted-foreground">{permission}</span>
+                </li>
+              ))}
+              {entry.cannot.map((permission) => (
+                <li key={permission} className="flex items-start gap-2 text-2xs">
+                  <span className="mt-0.5 text-subtle-foreground" aria-hidden>
+                    ✕
+                  </span>
+                  <span className="text-subtle-foreground line-through">{permission}</span>
+                </li>
+              ))}
+            </ul>
+          </Card>
+        ))}
+      </div>
+
+      <Card>
+        <CardContent className="flex items-start gap-2.5">
+          <ScrollText className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <p className="text-xs leading-5 text-muted-foreground">
+            This matrix reflects the role guards enforced on the API. Changing a member&apos;s role is not
+            possible from the product yet — no update route exists for organization memberships.
+          </p>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function AppearancePanel() {
+  const { theme, setTheme, resolvedTheme } = useTheme();
+
+  const options = [
+    { value: "light" as const, label: "Light", icon: Sun, description: "Bright surfaces" },
+    { value: "dark" as const, label: "Dark", icon: Moon, description: "Low-light surfaces" },
+    { value: "system" as const, label: "System", icon: Monitor, description: "Follow your OS" }
+  ];
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Theme</CardTitle>
+        <CardDescription>
+          Applied instantly and remembered on this device. Currently rendering in {resolvedTheme} mode.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div className="grid gap-3 sm:grid-cols-3">
+          {options.map((option) => {
+            const active = theme === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => setTheme(option.value)}
+                aria-pressed={active}
+                className={cn(
+                  "rounded-lg border p-3 text-left transition",
+                  active
+                    ? "border-primary bg-primary/[0.06] ring-1 ring-primary/30"
+                    : "border-border hover:border-border-strong hover:bg-surface-2"
+                )}
+              >
+                <span
+                  className={cn(
+                    "grid size-8 place-items-center rounded-md",
+                    active ? "bg-primary/12 text-primary" : "bg-surface-3 text-muted-foreground"
+                  )}
+                >
+                  <option.icon className="size-4" aria-hidden />
+                </span>
+                <p className="mt-2.5 text-sm font-medium">{option.label}</p>
+                <p className="text-2xs text-subtle-foreground">{option.description}</p>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-4 rounded-lg border border-border bg-surface-2 p-3">
+          <p className="mb-2 text-2xs font-semibold uppercase tracking-wider text-subtle-foreground">
+            Preview
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm">Primary</Button>
+            <Button size="sm" variant="secondary">
+              Secondary
+            </Button>
+            <Button size="sm" variant="ghost">
+              Ghost
+            </Button>
+            <Badge tone="success">Passed</Badge>
+            <Badge tone="danger">Failed</Badge>
+            <Badge tone="warning">Queued</Badge>
+            <Badge tone="info">Running</Badge>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
   );
 }

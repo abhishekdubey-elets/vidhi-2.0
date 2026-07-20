@@ -2,59 +2,281 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --background: 166 20% 7%;
-  --foreground: 170 20% 96%;
-  --muted: 168 14% 17%;
-  --muted-foreground: 168 8% 66%;
-  --border: 168 16% 19%;
-  --card: 168 18% 10%;
-  --card-foreground: 170 20% 96%;
-  --primary: 164 86% 45%;
-  --primary-foreground: 166 42% 8%;
-  --accent: 190 90% 58%;
-  --accent-foreground: 166 42% 8%;
-  --destructive: 3 86% 64%;
+/*
+ * QAutoAI design tokens.
+ *
+ * Every colour is stored as a bare HSL triplet so Tailwind can compose it with
+ * an alpha channel (`bg-surface-2/60`). Both themes define the same token names,
+ * so component code never branches on theme.
+ */
+
+@layer base {
+  :root {
+    /* Neutral ramp -------------------------------------------------------- */
+    --background: 170 24% 98%;
+    --surface-1: 0 0% 100%;
+    --surface-2: 168 24% 97%;
+    --surface-3: 168 22% 94%;
+    --overlay: 168 30% 12%;
+
+    --foreground: 170 30% 9%;
+    --muted-foreground: 168 9% 42%;
+    --subtle-foreground: 168 8% 55%;
+
+    --border: 168 18% 89%;
+    --border-strong: 168 16% 79%;
+
+    /* Brand --------------------------------------------------------------- */
+    --primary: 168 84% 30%;
+    --primary-foreground: 0 0% 100%;
+    --primary-muted: 168 70% 94%;
+
+    --accent: 199 89% 42%;
+    --accent-foreground: 0 0% 100%;
+
+    /* Semantic ------------------------------------------------------------ */
+    --success: 152 62% 32%;
+    --success-foreground: 0 0% 100%;
+    --success-muted: 152 60% 94%;
+
+    --warning: 32 88% 40%;
+    --warning-foreground: 0 0% 100%;
+    --warning-muted: 38 92% 94%;
+
+    --danger: 356 68% 46%;
+    --danger-foreground: 0 0% 100%;
+    --danger-muted: 356 80% 96%;
+
+    --info: 214 82% 46%;
+    --info-foreground: 0 0% 100%;
+    --info-muted: 214 90% 95%;
+
+    --ring: 168 84% 34%;
+
+    /* Chart series — ordered for categorical use, tuned for light surfaces. */
+    --chart-1: 168 78% 32%;
+    --chart-2: 199 85% 40%;
+    --chart-3: 258 68% 56%;
+    --chart-4: 32 84% 44%;
+    --chart-5: 340 68% 50%;
+    --chart-6: 152 56% 36%;
+
+    /* Shape --------------------------------------------------------------- */
+    --radius: 0.625rem;
+
+    /* Elevation — softer and tighter in light mode. */
+    --shadow-xs: 0 1px 2px hsl(168 24% 12% / 0.06);
+    --shadow-sm: 0 1px 3px hsl(168 24% 12% / 0.08), 0 1px 2px hsl(168 24% 12% / 0.04);
+    --shadow-md: 0 4px 12px hsl(168 24% 12% / 0.08), 0 2px 4px hsl(168 24% 12% / 0.04);
+    --shadow-lg: 0 12px 32px hsl(168 24% 12% / 0.10), 0 4px 8px hsl(168 24% 12% / 0.04);
+    --shadow-xl: 0 24px 56px hsl(168 24% 12% / 0.14), 0 8px 16px hsl(168 24% 12% / 0.06);
+
+    /* Glass panels. */
+    --glass-bg: 0 0% 100% / 0.72;
+    --glass-border: 168 20% 84% / 0.7;
+
+    /* App chrome. */
+    --sidebar: 168 26% 97%;
+    --topbar: 0 0% 100% / 0.78;
+  }
+
+  .dark {
+    --background: 168 26% 5%;
+    --surface-1: 168 22% 8%;
+    --surface-2: 168 20% 11%;
+    --surface-3: 168 17% 15%;
+    --overlay: 168 24% 9%;
+
+    --foreground: 165 22% 97%;
+    --muted-foreground: 168 10% 63%;
+    --subtle-foreground: 168 9% 48%;
+
+    --border: 168 14% 18%;
+    --border-strong: 168 13% 27%;
+
+    --primary: 165 84% 44%;
+    --primary-foreground: 168 45% 6%;
+    --primary-muted: 165 70% 44% / 0.14;
+
+    --accent: 194 90% 58%;
+    --accent-foreground: 196 60% 8%;
+
+    --success: 152 68% 46%;
+    --success-foreground: 152 60% 7%;
+    --success-muted: 152 68% 46% / 0.14;
+
+    --warning: 38 92% 58%;
+    --warning-foreground: 32 70% 8%;
+    --warning-muted: 38 92% 58% / 0.14;
+
+    --danger: 3 86% 64%;
+    --danger-foreground: 356 70% 8%;
+    --danger-muted: 3 86% 64% / 0.14;
+
+    --info: 210 92% 66%;
+    --info-foreground: 214 70% 8%;
+    --info-muted: 210 92% 66% / 0.14;
+
+    --ring: 165 84% 44%;
+
+    --chart-1: 165 80% 48%;
+    --chart-2: 194 88% 60%;
+    --chart-3: 262 82% 70%;
+    --chart-4: 38 92% 60%;
+    --chart-5: 340 82% 66%;
+    --chart-6: 152 62% 52%;
+
+    --shadow-xs: 0 1px 2px hsl(0 0% 0% / 0.28);
+    --shadow-sm: 0 1px 3px hsl(0 0% 0% / 0.34), 0 1px 2px hsl(0 0% 0% / 0.22);
+    --shadow-md: 0 4px 14px hsl(0 0% 0% / 0.38), 0 2px 4px hsl(0 0% 0% / 0.24);
+    --shadow-lg: 0 14px 38px hsl(0 0% 0% / 0.46), 0 4px 10px hsl(0 0% 0% / 0.28);
+    --shadow-xl: 0 28px 64px hsl(0 0% 0% / 0.56), 0 10px 20px hsl(0 0% 0% / 0.34);
+
+    --glass-bg: 168 24% 8% / 0.72;
+    --glass-border: 168 20% 60% / 0.14;
+
+    --sidebar: 168 26% 6%;
+    --topbar: 168 26% 5% / 0.78;
+  }
+
+  * {
+    border-color: hsl(var(--border));
+    box-sizing: border-box;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    min-height: 100vh;
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-feature-settings: "rlig" 1, "calt" 1, "ss01" 1;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  /* A single, consistent focus ring for every interactive element. */
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+    border-radius: calc(var(--radius) - 4px);
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.26);
+  }
+
+  /* Scrollbars styled to match the surface ramp rather than the OS. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border-strong)) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: hsl(var(--border-strong));
+    border: 3px solid transparent;
+    border-radius: 9999px;
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: hsl(var(--muted-foreground));
+  }
+
+  /* Numeric data should never shift width as it updates. */
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
 }
 
-* {
-  box-sizing: border-box;
+@layer components {
+  .glass {
+    background: hsl(var(--glass-bg));
+    border: 1px solid hsl(var(--glass-border));
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+  }
+
+  .grid-surface {
+    background-image:
+      linear-gradient(hsl(var(--foreground) / 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, hsl(var(--foreground) / 0.04) 1px, transparent 1px);
+    background-size: 42px 42px;
+  }
+
+  /* Shimmering placeholder used by every skeleton. */
+  .skeleton {
+    position: relative;
+    overflow: hidden;
+    background-color: hsl(var(--surface-3));
+    border-radius: calc(var(--radius) - 2px);
+  }
+
+  .skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(
+      90deg,
+      transparent,
+      hsl(var(--foreground) / 0.06),
+      transparent
+    );
+    animation: shimmer 1.6s ease-in-out infinite;
+  }
+
+  /* Fades the bottom of a scrollable region instead of a hard cut. */
+  .fade-bottom {
+    mask-image: linear-gradient(to bottom, black calc(100% - 2rem), transparent);
+    -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 2rem), transparent);
+  }
 }
 
-html {
-  scroll-behavior: smooth;
+@layer utilities {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
 }
 
-body {
-  min-height: 100vh;
-  background:
-    radial-gradient(circle at 12% 0%, rgba(20, 184, 166, 0.12), transparent 28rem),
-    linear-gradient(180deg, #07100f 0%, #0a1212 44%, #08100f 100%);
-  color: hsl(var(--foreground));
-  font-family:
-    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-feature-settings: "rlig" 1, "calt" 1;
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
 }
 
-a {
-  color: inherit;
-  text-decoration: none;
-}
-
-.glass {
-  border: 1px solid rgba(195, 218, 214, 0.12);
-  background: rgba(9, 20, 19, 0.72);
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.28);
-  backdrop-filter: blur(18px);
-}
-
-.grid-surface {
-  background-image:
-    linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
-  background-size: 42px 42px;
-}
-
-::selection {
-  background: rgba(45, 212, 191, 0.28);
+/* Respect the OS reduced-motion preference everywhere, including Framer Motion
+   driven transforms that Tailwind cannot reach. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

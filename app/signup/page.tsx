@@ -1,161 +1,192 @@
 "use client";
 
+import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { FormEvent, useState } from "react";
-import { ArrowRight, Building2, CheckCircle2, Loader2, LockKeyhole, Mail, UserRound } from "lucide-react";
-import { apiBaseUrl, persistAuthSession, readApiError, type AuthResponse } from "@/lib/auth-client";
+import { ArrowRight, Building2, Check, Eye, EyeOff, LockKeyhole, Mail, UserRound } from "lucide-react";
+import { ApiError, persistSession } from "@/lib/api/client";
+import { signup } from "@/lib/api/endpoints";
+import { AuthShell } from "@/components/auth/auth-shell";
+import { ErrorBanner } from "@/components/empty-state";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Field, Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+
+/** Mirrors the backend's own rule: 8–256 characters. */
+const MIN_PASSWORD_LENGTH = 8;
 
 export default function SignupPage() {
   const router = useRouter();
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [organizationName, setOrganizationName] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  const [name, setName] = React.useState("");
+  const [email, setEmail] = React.useState("");
+  const [organizationName, setOrganizationName] = React.useState("");
+  const [password, setPassword] = React.useState("");
+  const [showPassword, setShowPassword] = React.useState(false);
+  const [error, setError] = React.useState<ApiError | null>(null);
+  const [submitting, setSubmitting] = React.useState(false);
+
+  const passwordLongEnough = password.length >= MIN_PASSWORD_LENGTH;
+  const canSubmit = email.trim().length > 0 && organizationName.trim().length > 0 && passwordLongEnough;
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    setSuccess(null);
-    setIsSubmitting(true);
+    setSubmitting(true);
 
     try {
-      const response = await fetch(`${apiBaseUrl}/auth/signup`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name.trim() || null,
-          email,
-          password,
-          organization_name: organizationName
-        })
+      const session = await signup({
+        name: name.trim() || null,
+        email: email.trim(),
+        password,
+        organization_name: organizationName.trim()
       });
-
-      if (!response.ok) {
-        setError(await readApiError(response));
-        return;
-      }
-
-      const session = (await response.json()) as AuthResponse;
-      persistAuthSession(session);
-      setSuccess("Signup successful. Redirecting to your dashboard...");
-      window.setTimeout(() => router.push("/dashboard"), 900);
-    } catch {
-      setError("Unable to reach the QAutoAI API.");
-    } finally {
-      setIsSubmitting(false);
+      persistSession(session);
+      router.push("/dashboard");
+    } catch (caught) {
+      setError(
+        caught instanceof ApiError
+          ? caught
+          : new ApiError("Unable to create your account. Please try again.", 500)
+      );
+      setSubmitting(false);
     }
   }
 
   return (
-    <main className="min-h-screen px-4 py-8 md:px-8">
-      <div className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-6xl items-center justify-center">
-        <div className="w-full max-w-md">
-          <Link href="/" className="mb-8 flex items-center gap-2 text-sm font-semibold">
-            <span className="grid h-8 w-8 place-items-center rounded-md bg-primary text-primary-foreground">Q</span>
-            QAutoAI
+    <AuthShell
+      title="Create your workspace"
+      subtitle="Signup creates your account and a new organization you own."
+      footer={
+        <>
+          Already have an account?{" "}
+          <Link href="/login" className="font-medium text-primary transition hover:underline">
+            Sign in
           </Link>
+        </>
+      }
+    >
+      <form className="space-y-4" onSubmit={onSubmit}>
+        <Field label="Organization name" htmlFor="signup-org" required>
+          <div className="relative">
+            <Building2
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden
+            />
+            <Input
+              id="signup-org"
+              className="pl-9"
+              value={organizationName}
+              onChange={(event) => setOrganizationName(event.target.value)}
+              placeholder="Acme Engineering"
+              autoComplete="organization"
+              maxLength={255}
+              required
+              autoFocus
+            />
+          </div>
+        </Field>
 
-          <Card className="bg-white/[0.035]">
-            <CardHeader>
-              <CardTitle>Create account</CardTitle>
-              <p className="text-sm leading-6 text-muted-foreground">Create your user and organization in QAutoAI.</p>
-            </CardHeader>
-            <CardContent>
-              <form className="space-y-4" onSubmit={handleSubmit}>
-                <label className="block space-y-2 text-sm">
-                  <span className="text-muted-foreground">Name</span>
-                  <div className="relative">
-                    <UserRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      className="pl-9"
-                      value={name}
-                      onChange={(event) => setName(event.target.value)}
-                      autoComplete="name"
-                    />
-                  </div>
-                </label>
+        <Field label="Your name" htmlFor="signup-name">
+          <div className="relative">
+            <UserRound
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden
+            />
+            <Input
+              id="signup-name"
+              className="pl-9"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="Optional"
+              autoComplete="name"
+              maxLength={255}
+            />
+          </div>
+        </Field>
 
-                <label className="block space-y-2 text-sm">
-                  <span className="text-muted-foreground">Work email</span>
-                  <div className="relative">
-                    <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      className="pl-9"
-                      type="email"
-                      value={email}
-                      onChange={(event) => setEmail(event.target.value)}
-                      autoComplete="email"
-                      required
-                    />
-                  </div>
-                </label>
+        <Field label="Email" htmlFor="signup-email" required>
+          <div className="relative">
+            <Mail
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden
+            />
+            <Input
+              id="signup-email"
+              className="pl-9"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="you@company.com"
+              autoComplete="email"
+              required
+            />
+          </div>
+        </Field>
 
-                <label className="block space-y-2 text-sm">
-                  <span className="text-muted-foreground">Organization</span>
-                  <div className="relative">
-                    <Building2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      className="pl-9"
-                      value={organizationName}
-                      onChange={(event) => setOrganizationName(event.target.value)}
-                      autoComplete="organization"
-                      required
-                    />
-                  </div>
-                </label>
+        <Field label="Password" htmlFor="signup-password" required>
+          <div className="relative">
+            <LockKeyhole
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden
+            />
+            <Input
+              id="signup-password"
+              className="pl-9 pr-9"
+              type={showPassword ? "text" : "password"}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              autoComplete="new-password"
+              minLength={MIN_PASSWORD_LENGTH}
+              required
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((current) => !current)}
+              aria-label={showPassword ? "Hide password" : "Show password"}
+              className="absolute right-2 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded text-muted-foreground transition hover:bg-surface-3 hover:text-foreground"
+            >
+              {showPassword ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+            </button>
+          </div>
+          <p
+            className={cn(
+              "mt-1.5 flex items-center gap-1.5 text-xs transition-colors",
+              password.length === 0
+                ? "text-subtle-foreground"
+                : passwordLongEnough
+                  ? "text-success"
+                  : "text-warning"
+            )}
+          >
+            {passwordLongEnough ? <Check className="size-3" aria-hidden /> : null}
+            At least {MIN_PASSWORD_LENGTH} characters
+          </p>
+        </Field>
 
-                <label className="block space-y-2 text-sm">
-                  <span className="text-muted-foreground">Password</span>
-                  <div className="relative">
-                    <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      className="pl-9"
-                      type="password"
-                      value={password}
-                      onChange={(event) => setPassword(event.target.value)}
-                      autoComplete="new-password"
-                      minLength={8}
-                      required
-                    />
-                  </div>
-                </label>
+        {error ? (
+          <ErrorBanner
+            title={error.isOffline ? "Cannot reach the API" : "Could not create account"}
+            description={error.message}
+          />
+        ) : null}
 
-                {error && (
-                  <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-red-200">
-                    {error}
-                  </div>
-                )}
+        <Button
+          className="w-full"
+          size="lg"
+          type="submit"
+          loading={submitting}
+          loadingText="Creating workspace…"
+          disabled={!canSubmit}
+        >
+          Create workspace
+          <ArrowRight />
+        </Button>
 
-                {success && (
-                  <div className="flex items-center gap-2 rounded-md border border-primary/35 bg-primary/10 px-3 py-2 text-sm text-primary">
-                    <CheckCircle2 className="h-4 w-4" />
-                    {success}
-                  </div>
-                )}
-
-                <Button className="w-full" size="lg" type="submit" disabled={isSubmitting}>
-                  {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
-                  Create workspace
-                </Button>
-              </form>
-
-              <p className="mt-6 text-center text-sm text-muted-foreground">
-                Already have an account?{" "}
-                <Link href="/login" className="text-primary hover:text-primary/80">
-                  Log in
-                </Link>
-              </p>
-            </CardContent>
-          </Card>
-        </div>
-      </div>
-    </main>
+        <p className="text-center text-2xs leading-4 text-subtle-foreground">
+          You will be the organization admin and can invite teammates afterwards.
+        </p>
+      </form>
+    </AuthShell>
   );
 }

@@ -1,170 +1,818 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowUpRight, Bot, Loader2 } from "lucide-react";
-import { BrowserDistribution, CoverageBars, ExecutionTrend, type DistributionDatum, type ExecutionTrendDatum } from "@/components/dashboard/charts";
-import { StatCard } from "@/components/dashboard/stat-card";
+import * as React from "react";
+import Link from "next/link";
+import type { Route } from "next";
+import {
+  Activity,
+  ArrowRight,
+  Bug,
+  CheckCircle2,
+  Clock,
+  FileBarChart,
+  FlaskConical,
+  GitBranch,
+  Globe2,
+  Play,
+  Server,
+  Sparkles,
+  TriangleAlert
+} from "lucide-react";
+import { useWorkspace } from "@/components/providers/workspace-provider";
+import { useQuery } from "@/hooks/use-query";
+import {
+  getDashboardMetrics,
+  keys,
+  listAiAnalysis,
+  listBugReports,
+  listExecutions,
+  listReleaseReports,
+  listRepositories,
+  listTestCases,
+  listWebsiteScans
+} from "@/lib/api/endpoints";
+import type {
+  AIAnalysis,
+  BugReport,
+  DashboardMetrics,
+  Execution,
+  ReleaseReport,
+  Repository,
+  TestCase,
+  WebsiteScan
+} from "@/lib/api/types";
+import {
+  buildBrowserDistribution,
+  buildBugTrend,
+  buildDistribution,
+  buildExecutionSparkline,
+  buildExecutionTrend,
+  buildFailingBranches,
+  buildPassRateDelta,
+  buildQualityScore
+} from "@/lib/analytics";
+import {
+  BugTrendChart,
+  DistributionBarChart,
+  DonutChart,
+  ExecutionTrendChart,
+  PassRateChart
+} from "@/components/charts/lazy";
+import { MetricCard } from "@/components/dashboard/stat-card";
+import { DataState, isBlocked } from "@/components/data-state";
+import { PageHeading, RefreshControl } from "@/components/page-heading";
 import { EmptyState } from "@/components/empty-state";
-import { PageHeading } from "@/components/page-heading";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { apiBaseUrl, getStoredAuthSession, persistSelectedProject, readApiError } from "@/lib/auth-client";
+import { Badge, StatusChip } from "@/components/ui/badge";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress, ProgressRing, StackedProgress } from "@/components/ui/progress";
+import { Segmented } from "@/components/ui/tabs";
+import { SkeletonChart, SkeletonList, SkeletonMetricGrid } from "@/components/ui/skeleton";
+import {
+  formatCompact,
+  formatDuration,
+  formatNumber,
+  formatPercent,
+  formatRelativeTime,
+  formatSha,
+  humanizeToken
+} from "@/lib/format";
 
-type Project = { id: string; name: string };
-type Metrics = {
-  total_test_cases: number;
-  active_test_cases: number;
-  total_executions: number;
-  total_executed_tests: number;
-  passed_tests: number;
-  failed_tests: number;
-  pass_rate: number | null;
-  total_duration_seconds: number;
-  total_bug_reports: number;
-  open_bug_reports: number;
-};
-type Execution = {
-  id: string;
-  status: string;
-  total_tests: number;
-  passed_tests: number;
-  failed_tests: number;
-  duration_seconds: number;
-  branch?: string | null;
-  browsers: string[];
-  created_at: string;
-};
-type TestCase = { id: string; category: string };
-type AIAnalysis = { id: string; kind: string; output: Record<string, unknown>; created_at: string };
-type ReleaseReport = { id: string; release: string; risk_score?: number | null; created_at: string };
-
-function formatDuration(seconds: number) {
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainingSeconds = seconds % 60;
-  return remainingSeconds ? `${minutes}m ${remainingSeconds}s` : `${minutes}m`;
-}
-
-function statusTone(status: string): "green" | "cyan" | "amber" | "red" | "neutral" {
-  if (["passed", "completed", "success"].includes(status.toLowerCase())) return "green";
-  if (["failed", "error"].includes(status.toLowerCase())) return "red";
-  if (["running", "processing"].includes(status.toLowerCase())) return "cyan";
-  return "amber";
-}
-
-function analysisText(analysis: AIAnalysis) {
-  const candidate = analysis.output.summary ?? analysis.output.suggestion ?? analysis.output.message;
-  return typeof candidate === "string" ? candidate : null;
-}
-
+/**
+ * Executive overview.
+ *
+ * `/dashboard` returns lifetime totals only, so every trend on this page is
+ * aggregated client-side from the executions, bug reports and scans the API
+ * already returns. Where no comparison window exists yet, the delta is omitted
+ * rather than rendered as zero.
+ */
 export default function DashboardPage() {
-  const [projectId, setProjectId] = useState<string | null>(null);
-  const [metrics, setMetrics] = useState<Metrics | null>(null);
-  const [executions, setExecutions] = useState<Execution[]>([]);
-  const [testCases, setTestCases] = useState<TestCase[]>([]);
-  const [analyses, setAnalyses] = useState<AIAnalysis[]>([]);
-  const [reports, setReports] = useState<ReleaseReport[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { authenticated, projectId, project, isLoading: workspaceLoading } = useWorkspace();
+  const [range, setRange] = React.useState<"7" | "30" | "90">("30");
+  const days = Number(range);
 
-  const authHeaders = useCallback(() => {
-    const { accessToken, organizationId } = getStoredAuthSession();
-    if (!accessToken || !organizationId) return null;
-    return { accept: "application/json", authorization: `Bearer ${accessToken}`, "x-qautoai-organization-id": organizationId };
-  }, []);
+  const enabled = Boolean(projectId);
 
-  useEffect(() => {
-    async function load() {
-      const headers = authHeaders();
-      if (!headers) {
-        setError("Log in or sign up to view dashboard data.");
-        setLoading(false);
-        return;
-      }
-      try {
-        const projectsResponse = await fetch(`${apiBaseUrl}/projects`, { headers });
-        if (!projectsResponse.ok) throw new Error(await readApiError(projectsResponse));
-        const projects = (await projectsResponse.json()) as Project[];
-        const savedProjectId = localStorage.getItem("qautoai.projectId");
-        const project = projects.find((item) => item.id === savedProjectId) ?? projects[0];
-        if (!project) return;
+  const metrics = useQuery<DashboardMetrics>(
+    projectId ? keys.dashboard(projectId) : null,
+    () => getDashboardMetrics(projectId!),
+    { enabled }
+  );
+  const executions = useQuery<Execution[]>(
+    projectId ? keys.executions(projectId) : null,
+    () => listExecutions(projectId!),
+    { enabled }
+  );
+  const bugs = useQuery<BugReport[]>(
+    projectId ? keys.bugReports(projectId) : null,
+    () => listBugReports(projectId!),
+    { enabled }
+  );
+  const testCases = useQuery<TestCase[]>(
+    projectId ? keys.testCases(projectId) : null,
+    () => listTestCases(projectId!),
+    { enabled }
+  );
+  const scans = useQuery<WebsiteScan[]>(
+    projectId ? keys.websiteScans(projectId) : null,
+    () => listWebsiteScans(projectId!),
+    { enabled }
+  );
+  const repositories = useQuery<Repository[]>(
+    projectId ? keys.repositories(projectId) : null,
+    () => listRepositories(projectId!),
+    { enabled }
+  );
+  const reports = useQuery<ReleaseReport[]>(
+    projectId ? keys.releaseReports(projectId) : null,
+    () => listReleaseReports(projectId!),
+    { enabled }
+  );
+  const analyses = useQuery<AIAnalysis[]>(
+    projectId ? keys.aiAnalysis(projectId) : null,
+    () => listAiAnalysis(projectId!),
+    { enabled }
+  );
 
-        persistSelectedProject(project.id);
-        setProjectId(project.id);
-        const [metricsResponse, executionsResponse, testCasesResponse, analysesResponse, reportsResponse] = await Promise.all([
-          fetch(`${apiBaseUrl}/projects/${project.id}/dashboard`, { headers }),
-          fetch(`${apiBaseUrl}/projects/${project.id}/executions`, { headers }),
-          fetch(`${apiBaseUrl}/projects/${project.id}/test-cases`, { headers }),
-          fetch(`${apiBaseUrl}/projects/${project.id}/ai-analysis`, { headers }),
-          fetch(`${apiBaseUrl}/projects/${project.id}/release-reports`, { headers })
-        ]);
-        const responses = [metricsResponse, executionsResponse, testCasesResponse, analysesResponse, reportsResponse];
-        const failedResponse = responses.find((response) => !response.ok);
-        if (failedResponse) throw new Error(await readApiError(failedResponse));
-        setMetrics((await metricsResponse.json()) as Metrics);
-        setExecutions((await executionsResponse.json()) as Execution[]);
-        setTestCases((await testCasesResponse.json()) as TestCase[]);
-        setAnalyses((await analysesResponse.json()) as AIAnalysis[]);
-        setReports((await reportsResponse.json()) as ReleaseReport[]);
-      } catch (loadError) {
-        setError(loadError instanceof Error ? loadError.message : "Unable to load dashboard data.");
-      } finally {
-        setLoading(false);
-      }
-    }
-    void load();
-  }, [authHeaders]);
+  const executionRows = React.useMemo(() => executions.data ?? [], [executions.data]);
+  const bugRows = React.useMemo(() => bugs.data ?? [], [bugs.data]);
+  const testCaseRows = React.useMemo(() => testCases.data ?? [], [testCases.data]);
+  const scanRows = React.useMemo(() => scans.data ?? [], [scans.data]);
 
-  const executionTrend = useMemo<ExecutionTrendDatum[]>(() => {
-    const days = new Map<string, { passed: number; failed: number }>();
-    for (const execution of executions) {
-      const name = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(execution.created_at));
-      const current = days.get(name) ?? { passed: 0, failed: 0 };
-      current.passed += execution.passed_tests;
-      current.failed += execution.failed_tests;
-      days.set(name, current);
-    }
-    return [...days.entries()].reverse().map(([name, values]) => ({ name, ...values }));
-  }, [executions]);
-  const categoryData = useMemo<DistributionDatum[]>(() => {
-    const categories = new Map<string, number>();
-    for (const testCase of testCases) categories.set(testCase.category, (categories.get(testCase.category) ?? 0) + 1);
-    return [...categories.entries()].map(([name, value]) => ({ name, value }));
-  }, [testCases]);
-  const browserData = useMemo<DistributionDatum[]>(() => {
-    const browsers = new Map<string, number>();
-    for (const execution of executions) for (const browser of execution.browsers) browsers.set(browser, (browsers.get(browser) ?? 0) + 1);
-    return [...browsers.entries()].map(([name, value]) => ({ name, value }));
-  }, [executions]);
-  const suggestions = useMemo(() => analyses.map(analysisText).filter((text): text is string => Boolean(text)), [analyses]);
-  const latestReport = reports[0];
-  const statCards = metrics ? [
-    { label: "Total tests", value: String(metrics.total_test_cases), detail: `${metrics.active_test_cases} active`, tone: "green" as const },
-    { label: "Pass rate", value: metrics.pass_rate === null ? "No executions" : `${metrics.pass_rate}%`, detail: `${metrics.passed_tests} passed`, tone: "green" as const },
-    { label: "Executed tests", value: String(metrics.total_executed_tests), detail: `${metrics.total_executions} runs`, tone: "cyan" as const },
-    { label: "Failed tests", value: String(metrics.failed_tests), detail: "all executions", tone: "amber" as const },
-    { label: "Open bugs", value: String(metrics.open_bug_reports), detail: `${metrics.total_bug_reports} total`, tone: "amber" as const },
-    { label: "Run time", value: formatDuration(metrics.total_duration_seconds), detail: "all executions", tone: "cyan" as const }
-  ] : [];
+  const executionTrend = React.useMemo(
+    () => buildExecutionTrend(executionRows, days),
+    [executionRows, days]
+  );
+  const bugTrend = React.useMemo(() => buildBugTrend(bugRows, days), [bugRows, days]);
+  const browserSplit = React.useMemo(() => buildBrowserDistribution(executionRows), [executionRows]);
+  const categorySplit = React.useMemo(
+    () => buildDistribution(testCaseRows, (row) => row.category),
+    [testCaseRows]
+  );
+  const failingBranches = React.useMemo(() => buildFailingBranches(executionRows), [executionRows]);
+  const passRateDelta = React.useMemo(() => buildPassRateDelta(executionRows), [executionRows]);
+  const sparkline = React.useMemo(() => buildExecutionSparkline(executionRows), [executionRows]);
+
+  const quality = React.useMemo(
+    () =>
+      metrics.data
+        ? buildQualityScore({
+            passRate: metrics.data.pass_rate,
+            openBugs: metrics.data.open_bug_reports,
+            totalBugs: metrics.data.total_bug_reports,
+            totalExecutions: metrics.data.total_executions
+          })
+        : null,
+    [metrics.data]
+  );
+
+  const latestExecution = executionRows[0] ?? null;
+  const latestScan = scanRows[0] ?? null;
+  const latestReport = reports.data?.[0] ?? null;
+  const openBugs = bugRows.filter((bug) => bug.status.toLowerCase() === "open");
+
+  const refreshAll = React.useCallback(() => {
+    void metrics.refetch();
+    void executions.refetch();
+    void bugs.refetch();
+    void testCases.refetch();
+    void scans.refetch();
+    void repositories.refetch();
+    void reports.refetch();
+    void analyses.refetch();
+  }, [metrics, executions, bugs, testCases, scans, repositories, reports, analyses]);
+
+  const blockedProps = {
+    authenticated,
+    projectId: workspaceLoading ? undefined : projectId,
+    error: metrics.error,
+    onRetry: refreshAll,
+    entity: "dashboard metrics"
+  };
+  const blocked = isBlocked(blockedProps);
+
+  if (blocked && !workspaceLoading) {
+    return (
+      <>
+        <PageHeading
+          eyebrow="Overview"
+          title="Dashboard"
+          description="Quality signal across generation, execution and reporting."
+        />
+        <DataState {...blockedProps} />
+      </>
+    );
+  }
+
+  const loading = workspaceLoading || metrics.isLoading;
+  const noActivity =
+    !loading &&
+    metrics.data?.total_executions === 0 &&
+    metrics.data?.total_test_cases === 0 &&
+    scanRows.length === 0;
 
   return (
     <>
-      <PageHeading eyebrow="Live command center" title="Quality data for your selected project." description="Monitor persisted test cases, execution results, browser usage, bug totals, release risk, and AI analyses from the QAutoAI API." />
-      {error && <div className="mb-4 flex items-start gap-3 rounded-lg border border-red-400/25 bg-red-400/10 p-4 text-sm text-red-100"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}
-      {loading ? <Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading dashboard data...</CardContent></Card> : !projectId ? <EmptyState title="No project selected" description="Create a project from the website scanner or import an OpenAPI specification to populate this dashboard." /> : !metrics ? <EmptyState title="Dashboard data unavailable" description="The selected project could not be loaded from the API." kind="error" /> : <>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">{statCards.map((stat) => <StatCard key={stat.label} {...stat} />)}</div>
-        <div className="mt-4 grid gap-4 xl:grid-cols-[1.4fr_0.9fr]">
-          <Card><CardHeader><CardTitle>Execution trend</CardTitle></CardHeader><CardContent>{executionTrend.length ? <ExecutionTrend data={executionTrend} /> : <EmptyState title="No executions yet" description="Execution trend will appear after a connected execution worker records runs." />}</CardContent></Card>
-          <Card><CardHeader><CardTitle>AI analyses</CardTitle></CardHeader><CardContent className="space-y-3">{suggestions.length ? suggestions.map((suggestion, index) => <div key={`${suggestion}-${index}`} className="flex gap-3 rounded-lg border border-border bg-white/[0.03] p-3"><Bot className="mt-0.5 h-4 w-4 shrink-0 text-primary" /><p className="text-sm leading-6 text-muted-foreground">{suggestion}</p></div>) : <p className="text-sm leading-6 text-muted-foreground">No persisted AI analyses are available for this project.</p>}</CardContent></Card>
+      <PageHeading
+        eyebrow="Overview"
+        title={project ? `${project.name} quality overview` : "Dashboard"}
+        description="Aggregated from this project's executions, test cases, scans and reports."
+        meta={
+          latestExecution ? (
+            <>
+              <StatusChip status={latestExecution.status} />
+              <span className="text-2xs text-subtle-foreground">
+                Last run {formatRelativeTime(latestExecution.created_at)}
+                {latestExecution.branch ? ` on ${latestExecution.branch}` : ""}
+              </span>
+            </>
+          ) : null
+        }
+        action={
+          <>
+            <Segmented
+              value={range}
+              onChange={setRange}
+              ariaLabel="Trend range"
+              options={[
+                { value: "7", label: "7d" },
+                { value: "30", label: "30d" },
+                { value: "90", label: "90d" }
+              ]}
+            />
+            <RefreshControl
+              updatedAt={metrics.updatedAt}
+              isValidating={metrics.isValidating}
+              onRefresh={refreshAll}
+            />
+          </>
+        }
+      />
+
+      {loading ? (
+        <div className="space-y-4">
+          <SkeletonMetricGrid count={4} />
+          <div className="grid gap-4 xl:grid-cols-3">
+            <Card className="p-5 xl:col-span-2">
+              <SkeletonChart />
+            </Card>
+            <Card className="p-5">
+              <SkeletonList rows={4} />
+            </Card>
+          </div>
         </div>
-        <div className="mt-4 grid gap-4 xl:grid-cols-3">
-          <Card><CardHeader><CardTitle>Test case categories</CardTitle></CardHeader><CardContent>{categoryData.length ? <CoverageBars data={categoryData} /> : <EmptyState title="No test cases yet" description="Generated and imported test cases will be grouped here." />}</CardContent></Card>
-          <Card><CardHeader><CardTitle>Browser distribution</CardTitle></CardHeader><CardContent>{browserData.length ? <BrowserDistribution data={browserData} /> : <EmptyState title="No browser data yet" description="Browser distribution is recorded with execution results." />}</CardContent></Card>
-          <Card><CardHeader><CardTitle>Release risk</CardTitle></CardHeader><CardContent>{latestReport ? <div className="rounded-lg border border-border bg-white/[0.03] p-4"><div className="flex items-center justify-between gap-3"><span className="text-sm text-muted-foreground">{latestReport.release}</span><Badge tone={latestReport.risk_score !== null && latestReport.risk_score !== undefined && latestReport.risk_score >= 70 ? "red" : "green"}>Latest report</Badge></div><div className="mt-5 text-5xl font-semibold">{latestReport.risk_score ?? "-"}</div><p className="mt-2 text-sm text-muted-foreground">Risk score</p></div> : <EmptyState title="No release report yet" description="Release risk appears after a report is created and persisted." />}</CardContent></Card>
+      ) : noActivity ? (
+        <EmptyState
+          kind="empty"
+          icon={Activity}
+          title="No activity recorded yet"
+          description="This project has no test cases, executions or scans. Start by generating tests from a requirement, scanning a live site, or importing an API specification."
+          action={
+            <Link
+              href={"/generator" as Route}
+              className="inline-flex h-9 items-center gap-2 rounded-md bg-primary px-3.5 text-sm font-medium text-primary-foreground transition hover:bg-primary/90"
+            >
+              <Sparkles className="size-4" />
+              Generate tests with AI
+            </Link>
+          }
+          secondaryAction={
+            <Link
+              href={"/scanner" as Route}
+              className="inline-flex h-9 items-center gap-2 rounded-md border border-border bg-surface-2 px-3.5 text-sm font-medium transition hover:bg-surface-3"
+            >
+              <Globe2 className="size-4" />
+              Scan a website
+            </Link>
+          }
+        />
+      ) : (
+        <div className="space-y-4">
+          {/* Headline metrics */}
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <MetricCard
+              label="Pass rate"
+              value={formatPercent(metrics.data?.pass_rate)}
+              icon={CheckCircle2}
+              tone="success"
+              sparkline={sparkline}
+              delta={passRateDelta ? { value: passRateDelta.delta, label: "pts" } : null}
+              detail={
+                metrics.data
+                  ? `${formatCompact(metrics.data.passed_tests)} passed of ${formatCompact(metrics.data.total_executed_tests)}`
+                  : undefined
+              }
+              hint="Lifetime pass rate across every recorded execution. The delta compares the last 10 runs with the 10 before them."
+              href="/executions"
+            />
+            <MetricCard
+              label="Executions"
+              value={formatNumber(metrics.data?.total_executions ?? 0)}
+              icon={Play}
+              tone="info"
+              detail={
+                metrics.data ? `${formatDuration(metrics.data.total_duration_seconds)} total runtime` : undefined
+              }
+              href="/executions"
+            />
+            <MetricCard
+              label="Test cases"
+              value={formatNumber(metrics.data?.total_test_cases ?? 0)}
+              icon={FlaskConical}
+              tone="primary"
+              detail={
+                metrics.data ? `${formatNumber(metrics.data.active_test_cases)} marked active` : undefined
+              }
+              hint="Cases created by AI generation, OpenAPI import and repository analysis. New cases are stored as drafts."
+              href="/generator"
+            />
+            <MetricCard
+              label="Open bugs"
+              value={formatNumber(metrics.data?.open_bug_reports ?? 0)}
+              icon={Bug}
+              tone={metrics.data?.open_bug_reports ? "danger" : "success"}
+              detail={
+                metrics.data ? `${formatNumber(metrics.data.total_bug_reports)} reported in total` : undefined
+              }
+            />
+          </div>
+
+          {/* Trends */}
+          <div className="grid gap-4 xl:grid-cols-3">
+            <Card className="xl:col-span-2">
+              <CardHeader
+                action={
+                  <Link
+                    href={"/executions" as Route}
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground transition hover:text-foreground"
+                  >
+                    All executions <ArrowRight className="size-3" />
+                  </Link>
+                }
+              >
+                <CardTitle>Execution trend</CardTitle>
+                <CardDescription>Tests passed and failed per day over the last {days} days.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-4">
+                {executionTrend.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={Play}
+                    title="No executions recorded"
+                    description="Execution results appear here once a run is persisted for this project."
+                  />
+                ) : (
+                  <ExecutionTrendChart data={executionTrend} />
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Quality score</CardTitle>
+                <CardDescription>Composite of pass rate and open-bug ratio.</CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col items-center justify-center gap-4 py-6">
+                {quality ? (
+                  <>
+                    <ProgressRing
+                      value={quality.score}
+                      size={132}
+                      strokeWidth={9}
+                      tone={quality.score >= 80 ? "success" : quality.score >= 60 ? "warning" : "danger"}
+                    >
+                      <div className="text-center">
+                        <p className="text-3xl font-semibold tabular">{quality.score}</p>
+                        <p className="text-2xs text-subtle-foreground">out of 100</p>
+                      </div>
+                    </ProgressRing>
+                    <div className="w-full space-y-2.5">
+                      <ScoreRow label="Pass rate" weight="70%" value={quality.passComponent} />
+                      <ScoreRow label="Bug resolution" weight="30%" value={quality.bugComponent} />
+                    </div>
+                  </>
+                ) : (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={Activity}
+                    title="Not enough data"
+                    description="A quality score needs at least one recorded execution."
+                  />
+                )}
+              </CardContent>
+            </Card>
+          </div>
+
+          <div className="grid gap-4 xl:grid-cols-3">
+            <Card>
+              <CardHeader>
+                <CardTitle>Pass rate over time</CardTitle>
+                <CardDescription>Days without runs are left as gaps.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-4">
+                {executionTrend.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    title="No runs yet"
+                    description="Pass rate is plotted once executions exist."
+                  />
+                ) : (
+                  <PassRateChart data={executionTrend} />
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Bugs reported</CardTitle>
+                <CardDescription>Opened per day, plus the running total.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-4">
+                {bugTrend.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={Bug}
+                    title="No bugs reported"
+                    description="Bug reports created against this project appear here."
+                  />
+                ) : (
+                  <BugTrendChart data={bugTrend} />
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Test case categories</CardTitle>
+                <CardDescription>Distribution across generated suites.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-4">
+                {categorySplit.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={FlaskConical}
+                    title="No test cases"
+                    description="Generate or import tests to see their category split."
+                  />
+                ) : (
+                  <DonutChart
+                    data={categorySplit}
+                    centerValue={formatCompact(testCaseRows.length)}
+                    centerLabel="cases"
+                  />
+                )}
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Operational detail */}
+          <div className="grid gap-4 xl:grid-cols-3">
+            <Card className="xl:col-span-2">
+              <CardHeader
+                action={
+                  <Link
+                    href={"/executions" as Route}
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground transition hover:text-foreground"
+                  >
+                    View all <ArrowRight className="size-3" />
+                  </Link>
+                }
+              >
+                <CardTitle>Recent executions</CardTitle>
+                <CardDescription>Most recent runs recorded for this project.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-2">
+                {executionRows.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={Play}
+                    title="No executions"
+                    description="Runs persisted through the API appear here."
+                  />
+                ) : (
+                  <ul className="divide-y divide-border">
+                    {executionRows.slice(0, 6).map((execution) => {
+                      const executed = execution.passed_tests + execution.failed_tests;
+                      return (
+                        <li
+                          key={execution.id}
+                          className="flex items-center gap-3 px-3 py-3 transition hover:bg-surface-2/60"
+                        >
+                          <StatusChip status={execution.status} size="sm" />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate text-sm font-medium">
+                                {execution.branch || "unspecified branch"}
+                              </span>
+                              {execution.commit_sha ? (
+                                <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
+                                  {formatSha(execution.commit_sha)}
+                                </code>
+                              ) : null}
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <StackedProgress
+                                className="max-w-40"
+                                size="xs"
+                                segments={[
+                                  { value: execution.passed_tests, tone: "success", label: "Passed" },
+                                  { value: execution.failed_tests, tone: "danger", label: "Failed" },
+                                  { value: execution.skipped_tests, tone: "warning", label: "Skipped" }
+                                ]}
+                              />
+                              <span className="text-2xs text-subtle-foreground tabular">
+                                {formatNumber(execution.passed_tests)}/{formatNumber(executed)} passed
+                              </span>
+                            </div>
+                          </div>
+                          <div className="hidden shrink-0 text-right sm:block">
+                            <p className="text-xs tabular text-muted-foreground">
+                              {formatDuration(execution.duration_seconds)}
+                            </p>
+                            <p className="text-2xs text-subtle-foreground">
+                              {formatRelativeTime(execution.created_at)}
+                            </p>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </CardContent>
+            </Card>
+
+            <div className="space-y-4">
+              <Card>
+                <CardHeader>
+                  <CardTitle>Connected sources</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-3 p-4">
+                  <SourceRow
+                    icon={GitBranch}
+                    label="Repositories"
+                    value={formatNumber(repositories.data?.length ?? 0)}
+                    href="/repository-analysis"
+                    empty={(repositories.data?.length ?? 0) === 0}
+                    emptyLabel="Connect a repository"
+                  />
+                  <SourceRow
+                    icon={Globe2}
+                    label="Website scans"
+                    value={formatNumber(scanRows.length)}
+                    href="/scanner"
+                    empty={scanRows.length === 0}
+                    emptyLabel="Run your first scan"
+                  />
+                  <SourceRow
+                    icon={Sparkles}
+                    label="AI analyses"
+                    value={formatNumber(analyses.data?.length ?? 0)}
+                    href="/generator"
+                    empty={(analyses.data?.length ?? 0) === 0}
+                    emptyLabel="Generate tests"
+                  />
+                  <SourceRow
+                    icon={FileBarChart}
+                    label="Release reports"
+                    value={formatNumber(reports.data?.length ?? 0)}
+                    href="/reports"
+                    empty={(reports.data?.length ?? 0) === 0}
+                    emptyLabel="Publish a report"
+                  />
+                </CardContent>
+              </Card>
+
+              {latestScan ? (
+                <Card>
+                  <CardHeader action={<StatusChip status={latestScan.status} size="sm" />}>
+                    <CardTitle>Latest scan coverage</CardTitle>
+                    <CardDescription className="truncate">{latestScan.url}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-3 p-4">
+                    {(["pages", "forms", "buttons", "dropdowns"] as const).map((key) => {
+                      const bucket = latestScan.coverage_map?.[key];
+                      if (!bucket) return null;
+                      return (
+                        <div key={key}>
+                          <div className="mb-1 flex items-center justify-between text-xs">
+                            <span className="capitalize text-muted-foreground">{key}</span>
+                            <span className="tabular text-muted-foreground">
+                              {formatNumber(bucket.covered)}/{formatNumber(bucket.total)}
+                            </span>
+                          </div>
+                          <Progress
+                            value={bucket.percent}
+                            size="sm"
+                            tone={bucket.percent >= 70 ? "success" : bucket.percent >= 40 ? "warning" : "danger"}
+                            label={`${key} coverage`}
+                          />
+                        </div>
+                      );
+                    })}
+                    <p className="pt-1 text-2xs text-subtle-foreground">
+                      Scanned {formatRelativeTime(latestScan.created_at)} ·{" "}
+                      {formatNumber(latestScan.pages_crawled)} pages crawled
+                    </p>
+                  </CardContent>
+                </Card>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Risk */}
+          <div className="grid gap-4 xl:grid-cols-3">
+            <Card>
+              <CardHeader>
+                <CardTitle>Failures by branch</CardTitle>
+                <CardDescription>Branch is the only grouping executions carry.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-4">
+                {failingBranches.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={CheckCircle2}
+                    title="No failures recorded"
+                    description="Every recorded execution passed."
+                  />
+                ) : (
+                  <ul className="space-y-3">
+                    {failingBranches.map((branch) => (
+                      <li key={branch.name}>
+                        <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+                          <span className="truncate font-medium">{branch.name}</span>
+                          <span className="shrink-0 tabular text-danger">
+                            {formatNumber(branch.failed)} failed
+                          </span>
+                        </div>
+                        <Progress value={branch.failureRate} size="sm" tone="danger" />
+                        <p className="mt-1 text-2xs text-subtle-foreground tabular">
+                          {branch.failureRate.toFixed(1)}% of {formatNumber(branch.total)} tests across{" "}
+                          {branch.runs} {branch.runs === 1 ? "run" : "runs"}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>Browser coverage</CardTitle>
+                <CardDescription>Browsers recorded across executions.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-4">
+                {browserSplit.length === 0 ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={Server}
+                    title="No browsers recorded"
+                    description="Executions have not reported a browser matrix."
+                  />
+                ) : (
+                  <DistributionBarChart data={browserSplit} horizontal height={200} />
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader
+                action={
+                  <Link
+                    href={"/reports" as Route}
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground transition hover:text-foreground"
+                  >
+                    All reports <ArrowRight className="size-3" />
+                  </Link>
+                }
+              >
+                <CardTitle>Open items</CardTitle>
+                <CardDescription>Bugs awaiting resolution and the latest report.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3 p-4">
+                {openBugs.length === 0 && !latestReport ? (
+                  <EmptyState
+                    bordered={false}
+                    compact
+                    kind="empty"
+                    icon={CheckCircle2}
+                    title="Nothing outstanding"
+                    description="No open bug reports for this project."
+                  />
+                ) : (
+                  <>
+                    {openBugs.slice(0, 4).map((bug) => (
+                      <div key={bug.id} className="flex items-start gap-2.5">
+                        <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium">{bug.title}</p>
+                          <p className="text-2xs text-subtle-foreground">
+                            {humanizeToken(bug.severity)} · {formatRelativeTime(bug.created_at)}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                    {latestReport ? (
+                      <div className="border-t border-border pt-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-medium">{latestReport.release}</p>
+                            <p className="text-2xs text-subtle-foreground">
+                              <Clock className="mr-1 inline size-2.5" />
+                              {formatRelativeTime(latestReport.created_at)}
+                            </p>
+                          </div>
+                          {latestReport.risk_score !== null ? (
+                            <Badge
+                              tone={
+                                latestReport.risk_score >= 70
+                                  ? "danger"
+                                  : latestReport.risk_score >= 40
+                                    ? "warning"
+                                    : "success"
+                              }
+                            >
+                              Risk {latestReport.risk_score}
+                            </Badge>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </CardContent>
+            </Card>
+          </div>
         </div>
-        <Card className="mt-4"><CardHeader className="flex flex-row items-center justify-between"><CardTitle>Recent executions</CardTitle><Button variant="ghost" size="sm" disabled>View all <ArrowUpRight className="h-4 w-4" /></Button></CardHeader><CardContent>{executions.length === 0 ? <EmptyState title="No executions recorded" description="Connect an execution worker to store browser and API runs for this project." /> : <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm"><thead className="text-muted-foreground"><tr className="border-b border-border"><th className="py-3 font-medium">Run</th><th className="py-3 font-medium">Branch</th><th className="py-3 font-medium">Status</th><th className="py-3 font-medium">Duration</th><th className="py-3 font-medium">Browsers</th></tr></thead><tbody>{executions.slice(0, 10).map((execution) => <tr key={execution.id} className="border-b border-border/70"><td className="py-3 font-medium">{execution.id.slice(0, 8)}</td><td className="py-3 text-muted-foreground">{execution.branch ?? "-"}</td><td className="py-3"><Badge tone={statusTone(execution.status)}>{execution.status}</Badge></td><td className="py-3 text-muted-foreground">{formatDuration(execution.duration_seconds)}</td><td className="py-3 text-muted-foreground">{execution.browsers.length ? execution.browsers.join(", ") : "-"}</td></tr>)}</tbody></table></div>}</CardContent></Card>
-      </>}
+      )}
     </>
+  );
+}
+
+function ScoreRow({ label, weight, value }: { label: string; weight: string; value: number }) {
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between text-2xs">
+        <span className="text-muted-foreground">
+          {label} <span className="text-subtle-foreground">({weight})</span>
+        </span>
+        <span className="font-medium tabular">{value}</span>
+      </div>
+      <Progress value={value} size="xs" tone={value >= 80 ? "success" : value >= 60 ? "warning" : "danger"} />
+    </div>
+  );
+}
+
+function SourceRow({
+  icon: Icon,
+  label,
+  value,
+  href,
+  empty,
+  emptyLabel
+}: {
+  icon: React.ElementType;
+  label: string;
+  value: string;
+  href: string;
+  empty: boolean;
+  emptyLabel: string;
+}) {
+  return (
+    <Link
+      href={href as Route}
+      className="group -mx-2 flex items-center gap-3 rounded-md p-2 transition hover:bg-surface-2"
+    >
+      <span className="grid size-8 shrink-0 place-items-center rounded-md bg-surface-3 text-muted-foreground">
+        <Icon className="size-4" aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-medium">{label}</p>
+        {empty ? (
+          <p className="text-2xs text-primary">{emptyLabel}</p>
+        ) : (
+          <p className="text-2xs text-subtle-foreground">{value} connected</p>
+        )}
+      </div>
+      <ArrowRight
+        className="size-3.5 shrink-0 text-subtle-foreground opacity-0 transition group-hover:opacity-100"
+        aria-hidden
+      />
+    </Link>
   );
 }

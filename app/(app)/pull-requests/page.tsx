@@ -1,253 +1,301 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, ExternalLink, FolderPlus, GitFork, GitPullRequest, Loader2, RefreshCw } from "lucide-react";
+import * as React from "react";
+import Link from "next/link";
+import type { Route } from "next";
+import {
+  ExternalLink,
+  GitBranch,
+  GitMerge,
+  GitPullRequest,
+  GitPullRequestDraft,
+  Plug,
+  User
+} from "lucide-react";
+import { useWorkspace } from "@/components/providers/workspace-provider";
+import { useQuery } from "@/hooks/use-query";
+import { useDataTable } from "@/hooks/use-data-table";
+import { keys, listPullRequests, listRepositories } from "@/lib/api/endpoints";
+import type { PullRequest, Repository } from "@/lib/api/types";
+import { MetricCard } from "@/components/dashboard/stat-card";
+import { DataState, isBlocked } from "@/components/data-state";
+import { PageHeading, RefreshControl } from "@/components/page-heading";
 import { EmptyState } from "@/components/empty-state";
-import { PageHeading } from "@/components/page-heading";
+import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { apiBaseUrl, getStoredAuthSession, persistSelectedProject, readApiError } from "@/lib/auth-client";
+import { Card } from "@/components/ui/card";
+import { Select } from "@/components/ui/input";
+import { SkeletonList } from "@/components/ui/skeleton";
+import { Toolbar } from "@/components/ui/toolbar";
+import { formatNumber, formatRelativeTime } from "@/lib/format";
 
-type Project = { id: string; name: string };
-type AttachedRepository = { id: string; project_id: string; provider: string; url: string; default_branch: string };
-type GitHubRepository = { id: number; full_name: string; private: boolean };
-type PullRequest = {
-  repository_id: string;
-  repository_url: string;
-  number: number;
-  title: string;
-  url: string;
-  state: string;
-  draft: boolean;
-  author?: string | null;
-  base_branch?: string | null;
-  head_branch?: string | null;
-  updated_at?: string | null;
-  created_at?: string | null;
-};
-
-function repositoryName(url: string) {
-  return url.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "");
-}
-
-function formatDate(value?: string | null) {
-  if (!value) return "Unknown update time";
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
-}
-
+/**
+ * Pull requests.
+ *
+ * Fetched live from the provider on each request — nothing is cached
+ * server-side, so this reflects the current state of the connected
+ * repositories rather than a stored snapshot.
+ */
 export default function PullRequestsPage() {
-  const [projectId, setProjectId] = useState<string | null>(null);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [repositories, setRepositories] = useState<AttachedRepository[]>([]);
-  const [repositoryId, setRepositoryId] = useState("");
-  const [githubRepositories, setGitHubRepositories] = useState<GitHubRepository[]>([]);
-  const [repositoryToAttach, setRepositoryToAttach] = useState("");
-  const [newProjectName, setNewProjectName] = useState("");
-  const [pullRequests, setPullRequests] = useState<PullRequest[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [creatingProject, setCreatingProject] = useState(false);
-  const [attaching, setAttaching] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { authenticated, projectId, isLoading: workspaceLoading } = useWorkspace();
+  const [repositoryFilter, setRepositoryFilter] = React.useState<string>("all");
 
-  const authHeaders = useCallback(() => {
-    const { accessToken, organizationId } = getStoredAuthSession();
-    if (!accessToken || !organizationId) return null;
-    return { accept: "application/json", authorization: `Bearer ${accessToken}`, "x-qautoai-organization-id": organizationId };
-  }, []);
+  const repositories = useQuery<Repository[]>(
+    projectId ? keys.repositories(projectId) : null,
+    () => listRepositories(projectId!),
+    { enabled: Boolean(projectId) }
+  );
 
-  const loadRepositories = useCallback(async (id: string, headers: Record<string, string>) => {
-    const response = await fetch(`${apiBaseUrl}/projects/${id}/repositories`, { headers });
-    if (!response.ok) throw new Error(await readApiError(response));
-    const attachedRepositories = (await response.json()) as AttachedRepository[];
-    setRepositories(attachedRepositories.filter((repository) => repository.provider === "github"));
-    return attachedRepositories.filter((repository) => repository.provider === "github");
-  }, []);
+  const githubRepositories = React.useMemo(
+    () => (repositories.data ?? []).filter((repository) => repository.provider === "github"),
+    [repositories.data]
+  );
 
-  const loadGitHubRepositories = useCallback(async (headers: Record<string, string>) => {
-    const response = await fetch(`${apiBaseUrl}/integrations/github/repositories`, { headers });
-    if (!response.ok) throw new Error(await readApiError(response));
-    const availableRepositories = (await response.json()) as GitHubRepository[];
-    setGitHubRepositories(availableRepositories);
-    setRepositoryToAttach((current) => current || availableRepositories[0]?.full_name || "");
-  }, []);
+  const selectedRepositoryId = repositoryFilter === "all" ? undefined : repositoryFilter;
 
-  const loadPullRequests = useCallback(async (id: string, headers: Record<string, string>, selectedRepositoryId = "") => {
-    const query = selectedRepositoryId ? `?repository_id=${encodeURIComponent(selectedRepositoryId)}` : "";
-    const response = await fetch(`${apiBaseUrl}/projects/${id}/github/pull-requests${query}`, { headers });
-    if (!response.ok) throw new Error(await readApiError(response));
-    setPullRequests((await response.json()) as PullRequest[]);
-  }, []);
+  const pullRequests = useQuery<PullRequest[]>(
+    projectId ? keys.pullRequests(projectId, selectedRepositoryId) : null,
+    () => listPullRequests(projectId!, selectedRepositoryId),
+    { enabled: Boolean(projectId) && githubRepositories.length > 0, staleTime: 60_000 }
+  );
 
-  useEffect(() => {
-    async function load() {
-      const headers = authHeaders();
-      if (!headers) {
-        setError("Log in or sign up to monitor pull requests.");
-        setLoading(false);
-        return;
-      }
-      try {
-        const response = await fetch(`${apiBaseUrl}/projects`, { headers });
-        if (!response.ok) throw new Error(await readApiError(response));
-        const projects = (await response.json()) as Project[];
-        const savedProjectId = localStorage.getItem("qautoai.projectId");
-        const project = projects.find((item) => item.id === savedProjectId) ?? projects[0];
-        setProjects(projects);
-        if (!project) return;
-        persistSelectedProject(project.id);
-        setProjectId(project.id);
-        const attachedRepositories = await loadRepositories(project.id, headers);
-        await loadGitHubRepositories(headers);
-        const savedRepositoryId = localStorage.getItem("qautoai.pullRequestRepositoryId") ?? "";
-        const selectedRepositoryId = attachedRepositories.some((repository) => repository.id === savedRepositoryId) ? savedRepositoryId : "";
-        setRepositoryId(selectedRepositoryId);
-        await loadPullRequests(project.id, headers, selectedRepositoryId);
-      } catch (loadError) {
-        setError(loadError instanceof Error ? loadError.message : "Unable to load pull requests.");
-      } finally {
-        setLoading(false);
-      }
-    }
-    void load();
-  }, [authHeaders, loadGitHubRepositories, loadPullRequests, loadRepositories]);
+  const rows = React.useMemo(() => pullRequests.data ?? [], [pullRequests.data]);
 
-  async function selectProject(nextProjectId: string) {
-    const headers = authHeaders();
-    if (!headers) return;
-    setRefreshing(true);
-    setError(null);
-    setProjectId(nextProjectId);
-    persistSelectedProject(nextProjectId);
-    try {
-      await loadRepositories(nextProjectId, headers);
-      await loadGitHubRepositories(headers);
-      setRepositoryId("");
-      localStorage.removeItem("qautoai.pullRequestRepositoryId");
-      await loadPullRequests(nextProjectId, headers);
-    } catch (selectionError) {
-      setError(selectionError instanceof Error ? selectionError.message : "Unable to load this project.");
-    } finally {
-      setRefreshing(false);
-    }
+  const table = useDataTable<PullRequest, "number" | "title" | "updated_at" | "author">({
+    rows,
+    getRowId: (row) => `${row.repository_id}-${row.number}`,
+    searchFields: (row) => [row.title, row.author, row.head_branch, row.base_branch, String(row.number)],
+    sortAccessors: {
+      number: (row) => row.number,
+      title: (row) => row.title,
+      // Fall back to created_at — either timestamp may be null on a PR.
+      updated_at: (row) => new Date(row.updated_at ?? row.created_at ?? 0).getTime(),
+      author: (row) => row.author ?? ""
+    },
+    initialSort: { key: "updated_at", direction: "desc" },
+    pageSize: 50
+  });
+
+  const drafts = rows.filter((row) => row.draft).length;
+  const authors = new Set(rows.map((row) => row.author).filter(Boolean)).size;
+
+  const blockedProps = {
+    authenticated,
+    projectId: workspaceLoading ? undefined : projectId,
+    error: repositories.error,
+    onRetry: repositories.refetch,
+    entity: "repositories"
+  };
+  const blocked = isBlocked(blockedProps);
+
+  if (blocked && !workspaceLoading) {
+    return (
+      <>
+        <PageHeading
+          eyebrow="Source"
+          title="Pull Requests"
+          description="Open pull requests across connected repositories."
+        />
+        <DataState {...blockedProps} />
+      </>
+    );
   }
 
-  async function selectRepository(nextRepositoryId: string) {
-    const headers = authHeaders();
-    if (!headers || !projectId) return;
-    setRefreshing(true);
-    setError(null);
-    setRepositoryId(nextRepositoryId);
-    if (nextRepositoryId) localStorage.setItem("qautoai.pullRequestRepositoryId", nextRepositoryId);
-    else localStorage.removeItem("qautoai.pullRequestRepositoryId");
-    try {
-      await loadPullRequests(projectId, headers, nextRepositoryId);
-    } catch (selectionError) {
-      setError(selectionError instanceof Error ? selectionError.message : "Unable to load this repository.");
-    } finally {
-      setRefreshing(false);
-    }
-  }
-
-  async function createProject() {
-    const headers = authHeaders();
-    const name = newProjectName.trim();
-    if (!headers || !name) return;
-    setCreatingProject(true);
-    setError(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/projects`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ name })
-      });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const project = (await response.json()) as Project;
-      setProjects((current) => [project, ...current]);
-      setProjectId(project.id);
-      setNewProjectName("");
-      persistSelectedProject(project.id);
-      await Promise.all([loadRepositories(project.id, headers), loadGitHubRepositories(headers)]);
-      setPullRequests([]);
-    } catch (creationError) {
-      setError(creationError instanceof Error ? creationError.message : "Unable to create this project.");
-    } finally {
-      setCreatingProject(false);
-    }
-  }
-
-  async function attachRepository() {
-    const headers = authHeaders();
-    if (!headers || !projectId || !repositoryToAttach) return;
-    setAttaching(true);
-    setError(null);
-    try {
-      const response = await fetch(`${apiBaseUrl}/projects/${projectId}/repositories/github`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ provider: "github", full_name: repositoryToAttach })
-      });
-      if (!response.ok) throw new Error(await readApiError(response));
-      const attachedRepository = (await response.json()) as AttachedRepository;
-      await loadRepositories(projectId, headers);
-      setRepositoryId(attachedRepository.id);
-      localStorage.setItem("qautoai.pullRequestRepositoryId", attachedRepository.id);
-      await loadPullRequests(projectId, headers, attachedRepository.id);
-    } catch (attachmentError) {
-      setError(attachmentError instanceof Error ? attachmentError.message : "Unable to attach this repository.");
-    } finally {
-      setAttaching(false);
-    }
-  }
-
-  async function refresh() {
-    const headers = authHeaders();
-    if (!headers || !projectId) return;
-    setRefreshing(true);
-    setError(null);
-    try {
-      await loadPullRequests(projectId, headers, repositoryId);
-    } catch (refreshError) {
-      setError(refreshError instanceof Error ? refreshError.message : "Unable to refresh pull requests.");
-    } finally {
-      setRefreshing(false);
-    }
-  }
+  const loading = workspaceLoading || repositories.isLoading;
 
   return (
     <>
       <PageHeading
-        eyebrow="Pull request monitoring"
-        title="Review live open pull requests for your project."
-        description="QAutoAI reads open pull requests from GitHub for repositories attached to the selected project. Refresh to retrieve the latest provider state."
-        action={<Button onClick={refresh} disabled={loading || refreshing || !projectId}>{refreshing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}{refreshing ? "Refreshing" : "Refresh"}</Button>}
+        eyebrow="Source"
+        title="Pull Requests"
+        description="Open pull requests across the GitHub repositories attached to this project, read live from the provider."
+        meta={
+          rows.length > 0 ? (
+            <span className="text-2xs text-subtle-foreground">
+              {formatNumber(rows.length)} open across {formatNumber(githubRepositories.length)}{" "}
+              {githubRepositories.length === 1 ? "repository" : "repositories"}
+            </span>
+          ) : null
+        }
+        action={
+          githubRepositories.length > 0 ? (
+            <RefreshControl
+              updatedAt={pullRequests.updatedAt}
+              isValidating={pullRequests.isValidating}
+              onRefresh={pullRequests.refetch}
+            />
+          ) : null
+        }
       />
-      {!loading && !projectId && <Card className="mb-6"><CardHeader><CardTitle>Create a project</CardTitle></CardHeader><CardContent className="flex flex-col gap-3 md:flex-row"><input value={newProjectName} onChange={(event) => setNewProjectName(event.target.value)} placeholder="Project name" className="h-10 min-w-0 flex-1 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary/60 focus:ring-2 focus:ring-primary/20" /><Button onClick={createProject} disabled={creatingProject || !newProjectName.trim()}>{creatingProject ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderPlus className="h-4 w-4" />}{creatingProject ? "Creating" : "Create project"}</Button></CardContent></Card>}
-      {!loading && projectId && <div className="mb-6 space-y-3">
-        <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-        <label className="grid gap-1.5 text-sm text-muted-foreground">Project
-          <select value={projectId} onChange={(event) => void selectProject(event.target.value)} disabled={refreshing} className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">
-            {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-          </select>
-        </label>
-        <label className="grid gap-1.5 text-sm text-muted-foreground">Repository from GitHub
-          <select value={repositoryToAttach} onChange={(event) => setRepositoryToAttach(event.target.value)} disabled={refreshing || githubRepositories.length === 0} className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">
-            <option value="">{githubRepositories.length === 0 ? "No repositories returned by GitHub" : "Select repository"}</option>
-            {githubRepositories.map((repository) => <option key={repository.id} value={repository.full_name}>{repository.full_name}{repository.private ? " (private)" : ""}</option>)}
-          </select>
-        </label>
-        <Button className="self-end" onClick={attachRepository} disabled={attaching || refreshing || !repositoryToAttach}>{attaching ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitFork className="h-4 w-4" />}{attaching ? "Attaching" : "Attach repository"}</Button>
+
+      {loading ? (
+        <SkeletonList rows={4} />
+      ) : githubRepositories.length === 0 ? (
+        <EmptyState
+          kind="integration"
+          icon={GitPullRequest}
+          title="No GitHub repository attached"
+          description="Pull requests are read from GitHub through an attached repository. Connect GitHub and attach a repository to this project to see open PRs here."
+          action={
+            <Link
+              href={"/integrations" as Route}
+              className="inline-flex h-9 items-center gap-2 rounded-md bg-primary px-3.5 text-sm font-medium text-primary-foreground transition hover:bg-primary/90"
+            >
+              <Plug className="size-4" />
+              Connect GitHub
+            </Link>
+          }
+        />
+      ) : pullRequests.error ? (
+        <DataState
+          authenticated={authenticated}
+          projectId={projectId}
+          error={pullRequests.error}
+          onRetry={pullRequests.refetch}
+          entity="pull requests"
+        />
+      ) : pullRequests.isLoading ? (
+        <SkeletonList rows={5} />
+      ) : rows.length === 0 ? (
+        <EmptyState
+          kind="empty"
+          icon={GitMerge}
+          title="No open pull requests"
+          description="Every attached repository is clear. New pull requests appear here as soon as they are opened."
+        />
+      ) : (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <MetricCard
+              label="Open pull requests"
+              value={formatNumber(rows.length)}
+              icon={GitPullRequest}
+              tone="success"
+            />
+            <MetricCard
+              label="Drafts"
+              value={formatNumber(drafts)}
+              icon={GitPullRequestDraft}
+              tone="neutral"
+              detail={
+                rows.length > 0 ? `${((drafts / rows.length) * 100).toFixed(0)}% of open PRs` : undefined
+              }
+            />
+            <MetricCard
+              label="Contributors"
+              value={formatNumber(authors)}
+              icon={User}
+              tone="info"
+              detail="Distinct PR authors"
+            />
+          </div>
+
+          <Toolbar
+            search={table.search}
+            onSearchChange={table.setSearch}
+            searchPlaceholder="Search title, author or branch…"
+            onReset={table.resetFilters}
+            hasActiveFilters={table.hasActiveFilters}
+          >
+            {githubRepositories.length > 1 ? (
+              <Select
+                value={repositoryFilter}
+                onChange={(event) => setRepositoryFilter(event.target.value)}
+                aria-label="Filter by repository"
+                className="h-9 min-w-52 text-xs"
+              >
+                <option value="all">All repositories</option>
+                {githubRepositories.map((repository) => (
+                  <option key={repository.id} value={repository.id}>
+                    {repository.url.replace(/^https?:\/\/(www\.)?github\.com\//, "")}
+                  </option>
+                ))}
+              </Select>
+            ) : null}
+          </Toolbar>
+
+          {table.rows.length === 0 ? (
+            <EmptyState
+              kind="search"
+              title="No pull requests match"
+              description="Try a different title, author or branch."
+              action={
+                <Button variant="secondary" size="sm" onClick={table.resetFilters}>
+                  Clear filters
+                </Button>
+              }
+            />
+          ) : (
+            <Card className="overflow-hidden">
+              <ul className="divide-y divide-border">
+                {table.rows.map((pullRequest) => (
+                  <li key={`${pullRequest.repository_id}-${pullRequest.number}`}>
+                    <a
+                      href={pullRequest.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-start gap-3 p-4 transition hover:bg-surface-2"
+                    >
+                      <span
+                        className={`mt-0.5 shrink-0 ${
+                          pullRequest.draft ? "text-muted-foreground" : "text-success"
+                        }`}
+                      >
+                        {pullRequest.draft ? (
+                          <GitPullRequestDraft className="size-4" aria-hidden />
+                        ) : (
+                          <GitPullRequest className="size-4" aria-hidden />
+                        )}
+                      </span>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium leading-5">{pullRequest.title}</span>
+                          {pullRequest.draft ? (
+                            <Badge tone="neutral" size="sm">
+                              Draft
+                            </Badge>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-subtle-foreground">
+                          <span className="font-mono">#{pullRequest.number}</span>
+                          <span className="truncate">
+                            {pullRequest.repository_url.replace(/^https?:\/\/(www\.)?github\.com\//, "")}
+                          </span>
+                          {pullRequest.head_branch && pullRequest.base_branch ? (
+                            <span className="inline-flex items-center gap-1">
+                              <GitBranch className="size-2.5" aria-hidden />
+                              <code className="font-mono">{pullRequest.head_branch}</code>
+                              <span aria-hidden>→</span>
+                              <code className="font-mono">{pullRequest.base_branch}</code>
+                            </span>
+                          ) : null}
+                          {pullRequest.updated_at || pullRequest.created_at ? (
+                            <span>
+                              Updated {formatRelativeTime(pullRequest.updated_at ?? pullRequest.created_at)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {pullRequest.author ? (
+                        <span className="hidden shrink-0 items-center gap-2 sm:flex">
+                          <Avatar name={pullRequest.author} size="sm" />
+                          <span className="text-2xs text-muted-foreground">{pullRequest.author}</span>
+                        </span>
+                      ) : null}
+
+                      <ExternalLink className="mt-0.5 size-3.5 shrink-0 text-subtle-foreground" aria-hidden />
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
         </div>
-        <label className="grid max-w-xl gap-1.5 text-sm text-muted-foreground">Monitoring scope
-          <select value={repositoryId} onChange={(event) => void selectRepository(event.target.value)} disabled={refreshing || repositories.length === 0} className="h-10 min-w-0 rounded-md border border-border bg-white/[0.04] px-3 text-sm text-foreground outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20">
-            <option value="">{repositories.length === 0 ? "Attach a GitHub repository above" : "All attached repositories"}</option>
-            {repositories.map((repository) => <option key={repository.id} value={repository.id}>{repositoryName(repository.url)}</option>)}
-          </select>
-        </label>
-      </div>}
-      {error && <div className="mb-4 flex items-start gap-3 rounded-lg border border-red-400/25 bg-red-400/10 p-4 text-sm text-red-100"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}
-      {loading ? <Card><CardContent className="flex min-h-64 items-center justify-center gap-3 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading pull requests...</CardContent></Card> : !projectId ? <EmptyState title="No project selected" description="Attach a GitHub repository to a project from Settings before monitoring pull requests." /> : pullRequests.length === 0 ? <EmptyState title="No open pull requests" description="The selected project has no open pull requests across its attached GitHub repositories." /> : <div className="space-y-4">{pullRequests.map((pullRequest) => <Card key={`${pullRequest.repository_id}-${pullRequest.number}`}><CardHeader className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"><div className="min-w-0"><div className="flex items-center gap-2"><GitPullRequest className="h-4 w-4 text-primary" /><Badge tone={pullRequest.draft ? "amber" : "green"}>{pullRequest.draft ? "Draft" : pullRequest.state}</Badge></div><h2 className="mt-3 break-words text-base font-semibold">#{pullRequest.number} {pullRequest.title}</h2><p className="mt-2 break-all text-sm text-muted-foreground">{repositoryName(pullRequest.repository_url)}</p></div><a href={pullRequest.url} target="_blank" rel="noreferrer" className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-border bg-white/[0.04] px-3 text-xs font-medium transition hover:bg-white/[0.08]"><ExternalLink className="h-4 w-4" />Open in GitHub</a></CardHeader><CardContent className="grid gap-3 text-sm text-muted-foreground md:grid-cols-3"><div><span className="block text-xs uppercase tracking-wide text-muted-foreground">Branches</span><p className="mt-1 break-all">{pullRequest.head_branch ?? "-"} to {pullRequest.base_branch ?? "-"}</p></div><div><span className="block text-xs uppercase tracking-wide text-muted-foreground">Author</span><p className="mt-1">{pullRequest.author ?? "Unknown"}</p></div><div><span className="block text-xs uppercase tracking-wide text-muted-foreground">Updated</span><p className="mt-1">{formatDate(pullRequest.updated_at ?? pullRequest.created_at)}</p></div></CardContent></Card>)}</div>}
+      )}
     </>
   );
 }

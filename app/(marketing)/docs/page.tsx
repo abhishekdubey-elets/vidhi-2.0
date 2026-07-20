@@ -12,9 +12,9 @@ export default function DocsPage() {
         {[
           ["Architecture", "Next.js frontend, FastAPI backend, PostgreSQL, Redis, BullMQ/RabbitMQ, S3, Kubernetes.", ServerCog],
           ["API", "REST endpoints for projects, test cases, executions, bug reports, AI analyses, and integrations.", Code2],
-          ["Playbooks", "CI/CD release gates, Jira triage, Slack alerts, visual baselines, and self-healing selectors.", BookOpen]
+          ["Playbooks", "Connecting GitHub and GitLab, indexing a branch, importing an OpenAPI specification, and publishing release reports.", BookOpen]
         ].map(([title, copy, Icon]) => (
-          <Card key={title as string} className="bg-white/[0.035]">
+          <Card key={title as string} className="bg-surface-2">
             <CardContent className="p-6">
               <Icon className="h-6 w-6 text-primary" />
               <h2 className="mt-5 font-semibold">{title as string}</h2>

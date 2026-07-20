@@ -141,7 +141,12 @@ class ScreenshotRead(ORMModel):
     execution_id: UUID
     storage_url: str
     diff_score: float | None = None
-    metadata: dict
+    # Must mirror the ORM attribute name, not the column name. The column is
+    # called "metadata", but `Screenshot.metadata_json` is what holds the JSONB
+    # value — `getattr(row, "metadata")` on a declarative instance resolves to
+    # SQLAlchemy's `Base.metadata`, which fails validation and 500s the route.
+    # The alias keeps the wire format as "metadata".
+    metadata_json: dict = Field(serialization_alias="metadata")
     created_at: datetime
     updated_at: datetime
 

@@ -12,10 +12,41 @@ QAutoAI is an AI-powered QA automation SaaS foundation for generating, executing
 
 ## Stack
 
-- Frontend: Next.js 15, React 19, TypeScript, Tailwind CSS, Framer Motion, React Flow
+- Frontend: Next.js 15, React 19, TypeScript, Tailwind CSS, Recharts, React Flow
 - Backend: FastAPI, SQLAlchemy async ORM, Alembic migrations, JWT auth, RBAC dependencies
 - Data: PostgreSQL, Redis, RabbitMQ
 - Infrastructure: Docker Compose, Kubernetes manifests, GitHub Actions
+
+## Frontend architecture
+
+```
+app/(app)/*          Product screens, one directory per route
+components/ui/       Design-system primitives (button, card, dialog, table, toast, …)
+components/shell/    Sidebar, top bar, command palette, activity panel
+components/providers/ Theme and workspace (session + active project) context
+lib/api/             Typed client: types.ts (wire shapes), client.ts (fetch + auth), endpoints.ts
+lib/analytics.ts     Client-side aggregation of API records into trends
+hooks/               use-query (SWR cache), use-data-table, use-hotkeys
+data/navigation.ts   Sidebar sections and command-palette entries
+```
+
+Design tokens live in `app/globals.css` as HSL triplets and are surfaced through
+`tailwind.config.ts`. Light and dark define the same token names, so components
+never branch on theme. `ThemeProvider` writes the class onto `<html>` before
+first paint via an inlined script.
+
+`lib/api/endpoints.ts` is the single place that builds request URLs; screens call
+typed functions and cache through `useQuery`. Because no list endpoint supports
+`limit`/`offset`/sort/filter parameters, searching, sorting and paging are done
+client-side in `hooks/use-data-table.ts` over the full fetched collection.
+
+### Known API gaps surfaced in the UI
+
+The following tables exist in the database but no route exposes them, so the
+corresponding screens render an explicit "not wired up" state rather than
+placeholder data: `notifications`, `api_keys`, `logs` (audit), `subscriptions`,
+`invoices`, `videos`. There is also no `PUT`/`PATCH` anywhere in the API, so
+nothing in the product offers an edit affordance it could not honour.
 
 ## Environment
 

@@ -258,6 +258,26 @@ def github_pull_request_read(repository: Repository, pull_request: dict) -> GitH
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="GitHub returned an invalid pull request") from exc
 
 
+def pull_request_sort_key(pull_request: GitHubPullRequestRead) -> float:
+    """
+    Recency key for ordering pull requests, newest first.
+
+    Returns an epoch float rather than the datetime itself so the comparison can
+    never raise: both timestamps are optional, and a PR carrying neither would
+    otherwise put `None` in the sort key and take down the whole listing with a
+    TypeError. Naive values are treated as UTC, because mixing naive and aware
+    datetimes raises the same way.
+
+    Undated pull requests sort oldest, so they land last under `reverse=True`.
+    """
+    stamp = pull_request.updated_at or pull_request.created_at
+    if stamp is None:
+        return float("-inf")
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp()
+
+
 def github_callback_redirect(result: str, message: str | None = None) -> RedirectResponse:
     return integration_callback_redirect("github", result, message)
 
@@ -465,7 +485,7 @@ async def list_project_github_pull_requests(
         for repository, group in zip(repositories, pull_request_groups, strict=True)
         for pull_request in group
     ]
-    return sorted(pull_requests, key=lambda pull_request: pull_request.updated_at or pull_request.created_at, reverse=True)
+    return sorted(pull_requests, key=pull_request_sort_key, reverse=True)
 
 
 @router.post("/projects/{project_id}/repositories/github", response_model=RepositoryRead, status_code=status.HTTP_201_CREATED)
