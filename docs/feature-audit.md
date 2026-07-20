@@ -1,34 +1,223 @@
 # QAutoAI Feature Audit
 
-This audit records the current implementation as of 2026-07-19. It is intentionally based on code, API routes, database models, and migrations, not planned product scope.
+Current as of **2026-07-20**. Based on code, API routes, database models and
+migrations — not planned product scope. Where something is missing, the
+specific route or worker it needs is named so the gap is actionable.
 
-## Implemented
+Verified at the time of writing: 51 API routes, 13 product screens, 16 UI
+primitives, 31 passing backend tests, clean `tsc --noEmit`, clean `next lint`,
+successful production build.
 
-- Local email/password signup and login, JWT sessions, organization creation, RBAC dependencies, and authenticated project access.
-- PostgreSQL schema and Alembic migrations for users, organizations, projects, input sources, test cases, executions, bugs, analyses, scans, workflows, reports, integrations, billing records, API keys, notifications, and logs.
-- Project CRUD, test-case CRUD, execution CRUD, bug-report CRUD, workflow-pipeline CRUD, release-report CRUD, integration CRUD, and database-derived dashboard metrics APIs.
-- Website URL scanning for same-origin HTML pages, navigation, forms, buttons, dropdowns, user-flow graph, application map, coverage map, and persisted scan results.
-- OpenAPI JSON/YAML or URL import, persisted input sources, operation extraction, and persisted API, negative, validation, and authentication test-case generation.
-- GitHub OAuth connection with signed callback state, encrypted server-side OAuth credentials, authenticated repository discovery, repository attachment and detachment, branch selection, source-tree indexing, route/component/API/test detection, recent commit and open-pull-request collection, and persisted draft test-case generation. Route detection supports file-based Next.js routes and React Router/configured client paths.
-- OpenAI-backed natural-language test generation with structured-output validation, failed-provider audit rows, persisted AI analyses, and persisted draft test cases for selected QA categories and target frameworks.
-- Login, signup, dashboard, scanner, API-testing, executions, release reports, settings, pull-request monitoring, and repository-analysis screens backed by authenticated FastAPI APIs and real database rows.
-- Docker, Kubernetes manifests, CORS configuration, and backend importer/scanner/auth unit coverage.
+---
 
-## Incomplete Or Missing
+## 1. Implemented and working
 
-- GitLab is intentionally marked **Coming soon** in the frontend while its customer rollout is gated. The backend includes OAuth, repository discovery and attachment, per-repository verified webhooks, durable delivery persistence, and queue-worker processing. GitHub App deliveries also queue a worker that performs an authenticated ephemeral clone, re-analysis, Playwright execution when a repository supplies a runnable suite, and PR comments. GitLab uses the same worker for merge-request comments. Production activation still requires the provider credentials, public HTTPS callback/webhook URLs, and a worker runtime with access to Playwright browser dependencies.
-- External work-item integrations: Jira, Linear, Azure DevOps, Slack, Bitbucket, Sentry, Postman, and Figma.
-- Secure file ingestion and S3-backed processing for PRDs, existing test suites, CSV/XLSX manual cases, images, and screen recordings.
-- Production browser-execution workers, queues, cross-browser execution, artifact capture, visual comparison, accessibility/security/performance workers, and session replay.
-- LLM-backed root-cause analysis, self-healing tests, and autonomous QA agents. Natural-language test generation is implemented through the configured OpenAI provider.
-- The visual-regression screen now reads persisted screenshot artifacts and real diff scores from the API; screenshot capture and worker-backed baseline/current comparison remain missing. Workflow pipelines are persisted through the existing pipeline API; queue-backed pipeline execution remains missing. The shared shell has live project/account context.
-- Subscription billing, audit-log APIs, API-key lifecycle APIs, notification delivery, internationalization, command palette behavior, CI/CD pipelines, and deployment hardening beyond the starter manifests.
+### Backend
 
-## Completed In This Continuation
+- Email/password signup and login, JWT sessions, organization creation on
+  signup, RBAC via `require_roles`, and org-scoped access on every route.
+- PostgreSQL schema with 7 Alembic migrations covering users, organizations,
+  memberships, projects, repositories, input sources, test cases, executions,
+  screenshots, videos, bug reports, AI analyses, website scans, integrations,
+  webhook deliveries, workflow pipelines, release reports, notifications,
+  subscriptions, invoices, API keys and logs.
+- Create/list for projects, test cases, executions, bug reports, workflow
+  pipelines, release reports and integrations. Delete for projects and
+  repositories. Dashboard metrics computed with SQL aggregates.
+- Website crawler: same-origin page discovery, form/button/dropdown extraction,
+  workflow classification, user-flow graph, application map, coverage map and
+  persisted error list.
+- OpenAPI 3 / Swagger 2 import from URL or pasted document, with a success,
+  validation, negative and authentication case generated per operation.
+- GitHub OAuth and GitHub App: signed callback state, encrypted credentials,
+  repository discovery, attach/detach, branch listing, source-tree indexing
+  (routes, components, API endpoints, existing tests, frameworks), recent
+  commits, open pull requests, and deduplicated draft test-case generation.
+- GitLab OAuth, repository discovery and attachment with per-project webhooks.
+- OpenAI-backed natural-language test generation with structured-output
+  validation and persisted analyses.
+- Signature-verified inbound webhooks for GitHub and GitLab with duplicate
+  suppression and durable delivery rows.
 
-- Replaced the fabricated API-testing metrics and request matrix with a client backed by the existing authenticated OpenAPI-import API.
-- The API-testing screen now supports an OpenAPI URL or pasted JSON/YAML, persists imported sources and generated tests, derives metrics from stored test cases, and has loading, error, success, and empty states.
-- Added a dedicated `/repository-analysis` screen with real project, attached-repository, and branch selection. Repository analysis is no longer rendered in Settings.
-- Replaced fabricated execution history, replay, and release-report content with authenticated, database-backed execution and release-report views. Empty worker/report data now renders explicit empty states.
-- Replaced the fabricated workflow canvas with a database-backed pipeline-definition editor and saved-pipeline list. Queue-backed execution remains an explicit empty-state/TODO boundary.
-- Replaced the generator's fabricated checkout suite with an OpenAI-backed, project-aware natural-language test-generation flow that persists input sources, AI analysis, and generated draft cases.
+### Frontend
+
+- Unified design system: HSL token set in `app/globals.css` with **light and
+  dark** defining identical token names, surfaced through `tailwind.config.ts`.
+  No component branches on theme. The theme class is applied before first paint
+  via an inlined script, so there is no flash.
+- Application shell: collapsible sidebar with project switcher, favourites and
+  recents; top bar with breadcrumbs, quick-create, activity panel and account
+  menu; **command palette** (`⌘K` / `Ctrl+K`) with subsequence matching over
+  screens, projects and actions; `g`-then-key navigation.
+- 13 product screens, all reading authenticated API data: Dashboard, Projects,
+  AI Generator, Website Scanner, API Testing, Repositories, Pull Requests,
+  Executions, Visual Regression, Release Reports, Workflow, Integrations,
+  Settings.
+- Shared data layer: typed client (`lib/api/`), stale-while-revalidate cache
+  with in-flight dedupe and targeted invalidation (`hooks/use-query.ts`), and
+  client-side search/sort/filter/paginate/select (`hooks/use-data-table.ts`).
+- Client-derived analytics in `lib/analytics.ts` — execution trend, pass-rate
+  trend, bug trend, coverage trend, failures by branch, browser distribution and
+  a composite quality score. All aggregated from records the API genuinely
+  returns, with the derivation surfaced in the UI.
+- Accessibility: every interactive element carries an accessible name, skip link
+  to `#main-content`, labelled landmarks, a single visible focus ring, and
+  `prefers-reduced-motion` honoured globally.
+- Performance: charts and both graph editors are code-split behind
+  `next/dynamic`. Shared bundle 103 kB; pages 123–167 kB first load.
+
+### Platform
+
+- Docker Compose, Kubernetes manifests, CORS configuration.
+- GitHub Actions CI running `typecheck`, `build`, backend `pytest` and
+  `alembic history`.
+
+---
+
+## 2. Implemented but gated on configuration
+
+These have working code paths and fail with a clear message rather than
+silently. They need credentials, not development.
+
+| Capability | Needs |
+|---|---|
+| AI test generation | `QAUTOAI_OPENAI_API_KEY`. Returns 503 when unset, surfaced as "AI provider not configured". |
+| GitHub OAuth | Client ID, secret and callback URL. |
+| GitHub App | All six of app ID, slug, private key, webhook secret, install redirect URL and setup URL — the config validator is all-or-nothing. |
+| GitLab | Client ID, secret, plus **public HTTPS** callback and webhook URLs. Local placeholders are not reachable by GitLab. |
+| Repository worker | A runtime with Playwright browser dependencies for the clone/analyse/execute path. |
+
+---
+
+## 3. Blocked on backend work
+
+The database tables exist; nothing exposes them. Each screen states the missing
+endpoint rather than rendering a plausible but empty shell.
+
+| Area | Table | Missing route |
+|---|---|---|
+| Notifications | `notifications` | No route, and no `NotificationRead` schema. The top-bar panel composes a genuine activity feed from executions, scans, bugs and analyses instead. |
+| API keys | `api_keys` | `GET/POST/DELETE /api-keys` |
+| Audit log | `logs` | `GET /logs` |
+| Billing | `subscriptions`, `invoices` | `GET /subscriptions`, `GET /invoices`, plus a payment provider. Stripe columns exist but nothing is wired. |
+| Execution artifacts | `videos`, `screenshots` | `GET /executions/{id}/logs`, `GET /executions/{id}/screenshots`. Screenshots are project-scoped only, with no per-run filter. |
+| Webhook deliveries | `webhook_deliveries` | Written and counted, but no list/detail route. |
+
+Cross-cutting gaps:
+
+- **No `PUT` or `PATCH` anywhere.** Nothing is editable after creation — not a
+  test case's status, a bug's state, a project's name, a pipeline's `enabled`
+  flag, a member's role, or a user's profile. The UI deliberately offers no edit
+  affordance it could not honour.
+- **No pagination on any list endpoint.** Every list is an unbounded
+  `ORDER BY created_at DESC`. Searching, sorting and paging run client-side over
+  the full response, which will degrade once `test_cases` grows — repository
+  analysis alone can insert 120 rows per run.
+- **No pipeline execution.** Pipelines are stored definitions with no run route
+  and no link to an execution. Saving triggers nothing.
+- **No team management.** `GET /users` returns members but not their roles, and
+  there is no invite or role-change route.
+- **No visual baseline pairing.** Screenshots carry a diff score but there is no
+  baseline-versus-current relationship, so true visual regression is not
+  possible yet.
+
+---
+
+## 4. Not started
+
+- Work-item integrations: Jira, Linear, Azure DevOps, Slack, Bitbucket, Sentry,
+  Postman, Figma.
+- File ingestion and S3-backed processing for PRDs, existing suites, CSV/XLSX
+  manual cases, images and screen recordings.
+- Browser-execution workers, queues, cross-browser runs, artifact capture,
+  accessibility/security/performance workers, session replay.
+- LLM root-cause analysis, self-healing selectors, autonomous QA agents.
+- Internationalization.
+- **Frontend test coverage** — there is no test runner, no component tests and
+  no end-to-end suite. CI covers typecheck, build and backend pytest only. This
+  is the largest quality gap in the repository.
+
+---
+
+## 5. Changed in this continuation
+
+### Frontend rebuild
+
+Roughly 16,300 lines across 76 files. All existing backend behaviour preserved;
+two screens added (`/projects`, `/integrations`).
+
+- Built the design system, application shell, command palette, toast system,
+  theming and shared data layer described in §1.
+- Rebuilt all 13 screens on that foundation with loading, empty, error and
+  not-configured states throughout.
+- Replaced per-page `fetch` duplication with `lib/api/`; deleted the superseded
+  `lib/api.ts` and `lib/auth-client.ts`.
+- Code-split charts and graph editors: page first-load dropped from 260–290 kB
+  to 123–167 kB.
+
+### Bugs found and fixed
+
+Frontend — five caught by review after the rebuild, one reported from the UI:
+
+1. **Every data screen rendered blank.** `const blocked = <DataState … />` then
+   `if (blocked && …)` — a JSX element is always truthy, so the guard collapsed
+   and each page early-returned its heading with an empty body. Replaced with an
+   `isBlocked()` predicate across all 13 screens.
+2. **`invalidate()` never refetched.** Cache entries were dropped but nothing
+   re-ran the fetch, leaving queries at `isLoading` permanently. Compounded by
+   prefix matching: `keys.projects()` is `"projects"`, so creating a project
+   wiped every `projects/{id}/…` key. Now boundary-matched and wired to refetch.
+3. **Failed delete/detach reported success.** `remove.error` was read from the
+   same render's closure, so a failed request still closed the dialog and fired
+   a success toast.
+4. **Workflow template desync.** Re-loading a template passed an identical
+   object reference, so React bailed out and the canvas kept edits while the
+   saved draft silently reset.
+5. **Toast eviction stranded loading toasts**, whose later resolution became a
+   no-op.
+6. **Modal and command palette rendered off-centre.** A fill-mode `both`
+   animation ending at `scale(1)` permanently overrode the `-translate-x-1/2
+   -translate-y-1/2` centering utilities. Fixed with keyframes that carry the
+   translate, and a `position` prop pairing placement with animation.
+
+Backend — both with regression tests verified to fail against the original code:
+
+7. **`GET /projects/{id}/screenshots` returned 500** for every row once the table
+   was non-empty. `ScreenshotRead` declared `metadata: dict`, which under
+   `from_attributes` resolves to SQLAlchemy's `Base.metadata` rather than the
+   JSONB column. Fixed with the `serialization_alias` pattern already used by
+   `ProjectInputSourceRead`. Audited: no other response schema has this flaw.
+8. **`GET /projects/{id}/github/pull-requests` could 500** when a pull request
+   carried neither timestamp, putting `None` in the sort key. Replaced with an
+   epoch-float key that also normalises naive datetimes, since mixing naive and
+   aware values raises the same error.
+
+### Content accuracy
+
+Removed fabricated claims from the marketing surface: invented performance
+figures ("80%+ manual QA reduction", "312 tests in 6m 18s"), an invented customer
+testimonial, and advertised capabilities with no backend (OCR, computer vision,
+Figma, Jira, Jenkins, self-healing selectors, session replay). Pricing tiers were
+left as-is — a business decision, not fabricated data, though note there is no
+billing backend behind them.
+
+---
+
+## 6. Recommended next steps
+
+Ordered by value per unit of effort.
+
+1. **Add a frontend test runner.** Vitest plus Testing Library, and a smoke suite
+   over the data layer. Four of the six frontend bugs above were logic errors in
+   `hooks/` and `components/ui/` that a handful of unit tests would have caught
+   before review.
+2. **Add `PATCH` routes** for test cases, bug reports and pipelines. The single
+   biggest unlock — it turns several read-only screens into working tools.
+3. **Add pagination** (`limit`/`offset` or cursor) to `test-cases`, `executions`
+   and `screenshots` before data volume makes the client-side approach painful.
+4. **Build the execution worker.** Executions, screenshots and bug reports all
+   have schemas and UI waiting on real run data.
+5. **Expose per-execution logs and screenshots**, which makes the execution
+   drawer genuinely useful.
+6. **Then** billing, API keys and audit log — self-contained CRUD over tables
+   that already exist.

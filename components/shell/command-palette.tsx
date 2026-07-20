@@ -211,8 +211,9 @@ export function CommandPalette({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         size="lg"
+        position="top"
         hideClose
-        className="top-[15%] translate-y-0 overflow-hidden p-0"
+        className="overflow-hidden p-0"
         onKeyDown={onKeyDown}
         aria-label="Command palette"
       >

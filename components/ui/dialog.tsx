@@ -21,24 +21,42 @@ const sizeClasses = {
   xl: "max-w-4xl"
 } as const;
 
-/** Centred modal. Radix handles focus trapping, scroll lock and Escape. */
+/**
+ * Placement and entry animation are chosen together on purpose.
+ *
+ * A filled animation's final `transform` wins over Tailwind's translate
+ * utilities, so the keyframes have to carry the same translate the placement
+ * relies on. Pairing them here means a caller cannot override one without the
+ * other and knock the panel off centre.
+ */
+const positionClasses = {
+  center: "left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 data-[state=open]:animate-dialog-in",
+  top: "left-1/2 top-[12vh] -translate-x-1/2 data-[state=open]:animate-dialog-in-top"
+} as const;
+
+/** Modal panel. Radix handles focus trapping, scroll lock and Escape. */
 export const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
     size?: keyof typeof sizeClasses;
+    /** `top` pins the panel near the top of the viewport, as a palette wants. */
+    position?: keyof typeof positionClasses;
     hideClose?: boolean;
   }
->(function DialogContent({ className, children, size = "md", hideClose, ...props }, ref) {
+>(function DialogContent(
+  { className, children, size = "md", position = "center", hideClose, ...props },
+  ref
+) {
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className={overlayClasses} />
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2",
+          "fixed z-50 w-[calc(100vw-2rem)]",
           "rounded-xl border border-border bg-surface-1 shadow-xl",
           "max-h-[calc(100vh-4rem)] overflow-y-auto",
-          "data-[state=open]:animate-scale-in",
+          positionClasses[position],
           sizeClasses[size],
           className
         )}

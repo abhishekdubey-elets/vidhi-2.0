@@ -147,6 +147,22 @@ const config: Config = {
           from: { opacity: "0", transform: "scale(0.96)" },
           to: { opacity: "1", transform: "scale(1)" }
         },
+        /*
+         * Centred overlays need their own keyframes. An animation with
+         * fill-mode `both` keeps its final `transform` after finishing, which
+         * overrides Tailwind's `-translate-x-1/2 -translate-y-1/2` utilities and
+         * leaves the panel's top-left corner sitting on the viewport centre.
+         * Carrying the translate through the keyframes keeps it centred.
+         */
+        "dialog-in": {
+          from: { opacity: "0", transform: "translate(-50%, -50%) scale(0.96)" },
+          to: { opacity: "1", transform: "translate(-50%, -50%) scale(1)" }
+        },
+        /* Same, for panels pinned near the top (the command palette). */
+        "dialog-in-top": {
+          from: { opacity: "0", transform: "translate(-50%, 0) scale(0.98)" },
+          to: { opacity: "1", transform: "translate(-50%, 0) scale(1)" }
+        },
         "slide-in-right": {
           from: { transform: "translateX(100%)" },
           to: { transform: "translateX(0)" }
@@ -184,6 +200,8 @@ const config: Config = {
         "fade-in": "fade-in 0.2s ease-out both",
         "fade-up": "fade-up 0.28s cubic-bezier(0.16, 1, 0.3, 1) both",
         "scale-in": "scale-in 0.16s cubic-bezier(0.16, 1, 0.3, 1) both",
+        "dialog-in": "dialog-in 0.18s cubic-bezier(0.16, 1, 0.3, 1) both",
+        "dialog-in-top": "dialog-in-top 0.18s cubic-bezier(0.16, 1, 0.3, 1) both",
         "slide-in-right": "slide-in-right 0.28s cubic-bezier(0.16, 1, 0.3, 1) both",
         "slide-in-left": "slide-in-left 0.28s cubic-bezier(0.16, 1, 0.3, 1) both",
         "progress-sweep": "progress-sweep 1.4s ease-in-out infinite",
