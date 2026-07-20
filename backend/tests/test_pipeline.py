@@ -12,7 +12,8 @@ from app.services.pipeline import (
 )
 
 
-def step(name, *, fails=False, optional=False, cleanup=False, records=None, cancels=False):
+def step(name, *, fails=False, optional=False, cleanup=False, records=None, cancels=False,
+         ephemeral=False, restores=()):
     async def handler(context: PipelineContext):
         if records is not None:
             records.append(name)
@@ -23,7 +24,10 @@ def step(name, *, fails=False, optional=False, cleanup=False, records=None, canc
         context.set(name, "done")
         return {"ran": name}
 
-    return PipelineStep(name=name, handler=handler, optional=optional, cleanup=cleanup)
+    return PipelineStep(
+        name=name, handler=handler, optional=optional, cleanup=cleanup,
+        ephemeral=ephemeral, restores=restores,
+    )
 
 
 def run(steps, recorder=None, context=None):
@@ -200,3 +204,127 @@ def test_empty_pipeline_is_a_successful_no_op():
 
     assert result.status == COMPLETED
     assert result.completed == []
+
+
+# -- Context rehydration on resume -----------------------------------------
+
+
+def test_skipped_step_restores_its_declared_context_keys():
+    """A resumed run must see what the skipped step produced first time."""
+    seen = {}
+
+    async def consumer(context: PipelineContext):
+        seen["output"] = context.require("output")
+        return None
+
+    recorder = InMemoryRecorder(already_completed={"analyze": {"output": {"routes": 7}}})
+    result, _, context = run(
+        [
+            PipelineStep("analyze", lambda ctx: None, restores=("output",)),
+            PipelineStep("persist", consumer),
+        ],
+        recorder=recorder,
+    )
+
+    assert result.succeeded
+    assert seen["output"] == {"routes": 7}
+    assert context.get("output") == {"routes": 7}
+    assert result.rehydrated == ["analyze.output"]
+
+
+def test_ephemeral_step_reruns_even_though_it_succeeded_before():
+    """A checkout or token died with the previous process; rebuild it."""
+    order = []
+    recorder = InMemoryRecorder(already_completed={"clone": {"checkout": "/tmp/gone"}, "analyze": {"output": {}}})
+
+    result, _, _ = run(
+        [
+            step("clone", records=order, ephemeral=True),
+            PipelineStep("analyze", lambda ctx: None, restores=("output",)),
+        ],
+        recorder=recorder,
+    )
+
+    assert result.succeeded
+    assert order == ["clone"], "the ephemeral clone must run again"
+    assert "analyze" in result.skipped
+
+
+def test_step_is_rerun_when_its_promised_output_is_missing():
+    """A hole in the stored output is repaired by re-running, not ignored."""
+    order = []
+    # Completed, but the output does not contain the key it claims to restore.
+    recorder = InMemoryRecorder(already_completed={"analyze": {"counts": {}}})
+
+    result, _, _ = run(
+        [PipelineStep("analyze", step("analyze", records=order).handler, restores=("output",))],
+        recorder=recorder,
+    )
+
+    assert result.succeeded
+    assert order == ["analyze"], "a step missing its declared output must re-run"
+
+
+def test_require_fails_loudly_when_a_dependency_was_never_restored():
+    """Silently proceeding with a missing input is the failure mode to avoid."""
+
+    async def consumer(context: PipelineContext):
+        return {"value": context.require("never_set")}
+
+    result, _, _ = run([PipelineStep("consumer", consumer)])
+
+    assert result.status == FAILED
+    assert "never_set" in result.error
+
+
+def test_resume_does_not_repeat_a_side_effecting_step():
+    """The whole point: the PR comment must not be posted twice."""
+    posts = []
+
+    async def publish(context: PipelineContext):
+        posts.append("comment")
+        return {"comment_posted": True}
+
+    recorder = InMemoryRecorder(already_completed={"publish": {"comment_posted": True}})
+    result, _, context = run(
+        [PipelineStep("publish", publish, restores=("comment_posted",))],
+        recorder=recorder,
+    )
+
+    assert posts == [], "a completed publish step must not run again"
+    assert context.get("comment_posted") is True
+    assert result.succeeded
+
+
+def test_full_resume_after_a_mid_pipeline_failure():
+    """Ephemeral steps rebuild, completed work is restored, the rest continues."""
+    order = []
+
+    async def persist(context: PipelineContext):
+        # Depends on both a rebuilt value and a restored one.
+        assert context.require("checkout") == "/tmp/fresh"
+        assert context.require("output") == {"routes": 3}
+        order.append("persist")
+        return {"analysis_id": "a-1"}
+
+    async def clone(context: PipelineContext):
+        order.append("clone")
+        context.set("checkout", "/tmp/fresh")
+        return {"checkout": "/tmp/fresh"}
+
+    recorder = InMemoryRecorder(
+        already_completed={"clone": {"checkout": "/tmp/stale"}, "analyze": {"output": {"routes": 3}}}
+    )
+
+    result, _, _ = run(
+        [
+            PipelineStep("clone", clone, ephemeral=True),
+            PipelineStep("analyze", lambda ctx: None, restores=("output",)),
+            PipelineStep("persist", persist),
+        ],
+        recorder=recorder,
+    )
+
+    assert result.succeeded
+    assert order == ["clone", "persist"]
+    assert "analyze" in result.skipped

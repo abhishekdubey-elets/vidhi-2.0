@@ -65,6 +65,25 @@ class PipelineContext:
     def set(self, key: str, value: Any) -> None:
         self.data[key] = value
 
+    def require(self, key: str) -> Any:
+        """
+        Fetch a value a handler cannot proceed without.
+
+        Raises rather than returning None so a resume that failed to rehydrate a
+        dependency fails loudly at the step that needs it, instead of silently
+        producing a run with missing inputs.
+        """
+        if key not in self.data:
+            raise MissingContext(
+                f"'{key}' is not in the pipeline context. Either the step that produces it "
+                f"did not run, or it was skipped on resume without declaring 'restores'."
+            )
+        return self.data[key]
+
+
+class MissingContext(KeyError):
+    """A handler asked for context a prior step should have provided."""
+
 
 StepHandler = Callable[[PipelineContext], Awaitable[dict | None]]
 
@@ -77,13 +96,25 @@ class PipelineStep:
     optional: bool = False
     #: Always runs, including after an earlier failure (teardown).
     cleanup: bool = False
+    #: Re-runs on resume even if it previously succeeded, because what it
+    #: produces does not survive the process — a cloned working tree, a
+    #: short-lived access token, an ORM instance. Skipping such a step would
+    #: leave later steps referencing something that no longer exists.
+    ephemeral: bool = False
+    #: Context keys restored from this step's stored output when it is skipped.
+    #: Only declared keys are rehydrated; anything else a later step needs must
+    #: come from a step that re-runs.
+    restores: tuple[str, ...] = ()
 
 
 class StepRecorder(Protocol):
     """Persistence boundary. The database-backed implementation lives in the worker."""
 
-    async def completed_steps(self, plan_id: Any) -> set[str]:
-        """Names of steps already finished successfully, for resume."""
+    async def completed_outputs(self, plan_id: Any) -> dict[str, dict]:
+        """
+        Stored output of every step that already finished successfully, keyed by
+        step name. Drives both skipping and context rehydration on resume.
+        """
 
     async def start_step(self, plan_id: Any, name: str, sequence: int) -> Any:
         """Mark a step running; returns an identifier passed back on finish."""
@@ -110,6 +141,8 @@ class PipelineResult:
     error: str | None
     duration_ms: int
     steps: dict[str, dict]
+    #: `step.key` entries restored into the context on resume, for observability.
+    rehydrated: list[str] = field(default_factory=list)
 
     @property
     def succeeded(self) -> bool:
@@ -119,15 +152,24 @@ class PipelineResult:
 class InMemoryRecorder:
     """Recorder for tests and dry runs. Mirrors the database implementation."""
 
-    def __init__(self, already_completed: set[str] | None = None, cancel_after: int | None = None):
+    def __init__(
+        self,
+        already_completed: dict[str, dict] | set[str] | None = None,
+        cancel_after: int | None = None,
+    ):
         self.records: dict[str, dict] = {}
         self.order: list[str] = []
-        self._completed = already_completed or set()
+        # A bare set of names is accepted for brevity in tests that do not care
+        # about rehydration; it behaves as "completed, with no stored output".
+        if isinstance(already_completed, set):
+            self._completed = {name: {} for name in already_completed}
+        else:
+            self._completed = dict(already_completed or {})
         self._cancel_after = cancel_after
         self._checks = 0
 
-    async def completed_steps(self, plan_id: Any) -> set[str]:
-        return set(self._completed)
+    async def completed_outputs(self, plan_id: Any) -> dict[str, dict]:
+        return dict(self._completed)
 
     async def start_step(self, plan_id: Any, name: str, sequence: int) -> Any:
         self.records[name] = {"name": name, "sequence": sequence, "status": RUNNING}
@@ -139,7 +181,7 @@ class InMemoryRecorder:
             {"status": status, "duration_ms": duration_ms, "output": output or {}, "error": error}
         )
         if status == COMPLETED:
-            self._completed.add(step_ref)
+            self._completed[step_ref] = output or {}
 
     async def is_cancelled(self, plan_id: Any) -> bool:
         self._checks += 1
@@ -158,10 +200,11 @@ async def run_pipeline(
     reported on a pull request, not an exception for the worker loop to handle.
     """
     started = time.monotonic()
-    already_done = await recorder.completed_steps(context.plan_id)
+    already_done = await recorder.completed_outputs(context.plan_id)
 
     completed: list[str] = []
     skipped: list[str] = []
+    rehydrated: list[str] = []
     failed_step: str | None = None
     error: str | None = None
     cancelled = False
@@ -169,11 +212,29 @@ async def run_pipeline(
     for sequence, step in enumerate(steps):
         is_teardown = step.cleanup
 
-        # Resume: a successful step is never repeated, because handlers have
-        # side effects (clones, comments) that must not happen twice.
-        if step.name in already_done:
-            skipped.append(step.name)
-            continue
+        # Resume: a successful step is not repeated, because handlers have side
+        # effects (persisting rows, posting comments) that must not happen twice.
+        #
+        # An ephemeral step is the exception. Its product — a checkout, a token —
+        # died with the previous process, so skipping it would leave the steps
+        # that follow pointing at something that no longer exists.
+        if step.name in already_done and not step.ephemeral and not is_teardown:
+            stored = already_done[step.name] or {}
+            for key in step.restores:
+                if key in stored:
+                    context.set(key, stored[key])
+                    rehydrated.append(f"{step.name}.{key}")
+                else:
+                    # The step succeeded but did not record what it promised.
+                    # Better to re-run it than to continue with a hole.
+                    context.log(
+                        f"step '{step.name}' completed previously but stored no '{key}'; re-running it",
+                        level="warning",
+                    )
+                    break
+            else:
+                skipped.append(step.name)
+                continue
 
         # Once the run has failed or been cancelled, only teardown proceeds.
         if (failed_step or cancelled) and not is_teardown:
@@ -223,4 +284,5 @@ async def run_pipeline(
         error=error,
         duration_ms=int((time.monotonic() - started) * 1000),
         steps=getattr(recorder, "records", {}),
+        rehydrated=rehydrated,
     )

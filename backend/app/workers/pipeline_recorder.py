@@ -50,15 +50,16 @@ class DatabaseStepRecorder:
         self.plan_id = plan_id
         self._session_factory = session_factory
 
-    async def completed_steps(self, plan_id: Any) -> set[str]:
+    async def completed_outputs(self, plan_id: Any) -> dict[str, dict]:
+        """Stored output of each previously successful step, for rehydration."""
         async with self._session_factory() as session:
-            rows = await session.scalars(
-                select(ExecutionStep.name).where(
+            rows = await session.execute(
+                select(ExecutionStep.name, ExecutionStep.output).where(
                     ExecutionStep.plan_id == self.plan_id,
                     ExecutionStep.status == COMPLETED,
                 )
             )
-            return set(rows.all())
+            return {name: (output or {}) for name, output in rows.all()}
 
     async def start_step(self, plan_id: Any, name: str, sequence: int) -> Any:
         async with self._session_factory() as session:

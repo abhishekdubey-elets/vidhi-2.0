@@ -246,16 +246,33 @@ async def process_delivery(delivery_id: UUID) -> None:
         branch = delivery_branch(delivery, repository)
         checkout = Path(tempfile.mkdtemp(prefix="qautoai-"))
 
-        plan = ExecutionPlan(
-            project_id=delivery.project_id,
-            repository_id=delivery.repository_id,
-            webhook_delivery_id=delivery.id,
-            trigger=_plan_trigger(delivery),
-            status="running",
-            branch=branch,
-            started_at=datetime.now(timezone.utc),
+        # Reuse an unfinished plan for this delivery so a retry resumes rather
+        # than starting over. Steps that already succeeded are skipped and their
+        # recorded output is rehydrated into the context; ephemeral steps (the
+        # clone, the access token) re-run because their product did not survive.
+        plan = await session.scalar(
+            select(ExecutionPlan)
+            .where(
+                ExecutionPlan.webhook_delivery_id == delivery.id,
+                ExecutionPlan.status.notin_(("completed", "cancelled")),
+            )
+            .order_by(ExecutionPlan.created_at.desc())
+            .limit(1)
         )
-        session.add(plan)
+        if plan is None:
+            plan = ExecutionPlan(
+                project_id=delivery.project_id,
+                repository_id=delivery.repository_id,
+                webhook_delivery_id=delivery.id,
+                trigger=_plan_trigger(delivery),
+                status="running",
+                branch=branch,
+                started_at=datetime.now(timezone.utc),
+            )
+            session.add(plan)
+        else:
+            plan.status = "running"
+            plan.error_message = None
         await session.commit()
 
         recorder = DatabaseStepRecorder(plan.id)
@@ -266,13 +283,15 @@ async def process_delivery(delivery_id: UUID) -> None:
             return {"provider": integration.provider}
 
         async def step_clone(ctx: PipelineContext) -> dict:
-            await clone_repository(repository, delivery.provider, ctx.get("token"), branch, checkout)
+            await clone_repository(repository, delivery.provider, ctx.require("token"), branch, checkout)
             return {"branch": branch, "checkout": str(checkout)}
 
         async def step_analyze(ctx: PipelineContext) -> dict:
             output = local_analysis(repository, branch, checkout)
             ctx.set("output", output)
-            return {"counts": output.get("counts", {})}
+            # The full analysis is stored, not just the counts: `publish_review`
+            # reads it, and on resume this row is the only copy left.
+            return {"output": output, "counts": output.get("counts", {})}
 
         async def step_execute(ctx: PipelineContext) -> dict:
             execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout)
@@ -283,7 +302,7 @@ async def process_delivery(delivery_id: UUID) -> None:
         async def step_persist(ctx: PipelineContext) -> dict:
             # One commit covering analysis, generated cases and the execution,
             # matching the transaction boundary this worker has always used.
-            output = ctx.get("output")
+            output = ctx.require("output")
             analysis = AIAnalysis(
                 project_id=delivery.project_id,
                 kind=f"{delivery.provider}_webhook_analysis",
@@ -312,8 +331,8 @@ async def process_delivery(delivery_id: UUID) -> None:
             return {"created_test_cases": created, "analysis_id": str(analysis.id)}
 
         async def step_publish(ctx: PipelineContext) -> dict:
-            output = ctx.get("output")
-            execution_result = ctx.get("execution_result")
+            output = ctx.require("output")
+            execution_result = ctx.require("execution_result")
             execution_summary = (
                 f" Playwright executed {execution_result['total_tests']} tests with {execution_result['failed_tests']} failures."
                 if execution_result["executed"]
@@ -333,19 +352,27 @@ async def process_delivery(delivery_id: UUID) -> None:
             shutil.rmtree(checkout, ignore_errors=True)
             return {"removed": str(checkout)}
 
+        # `ephemeral` marks a step whose product cannot outlive the process, so
+        # it re-runs on resume. `restores` names the context keys rebuilt from a
+        # skipped step's stored output.
         steps = [
-            PipelineStep("authenticate", step_authenticate),
-            PipelineStep("clone", step_clone),
-            PipelineStep("analyze", step_analyze),
-            PipelineStep("execute_tests", step_execute),
-            PipelineStep("persist", step_persist),
-            PipelineStep("publish_review", step_publish),
+            # A short-lived installation token, never persisted.
+            PipelineStep("authenticate", step_authenticate, ephemeral=True),
+            # The checkout is a temp directory that cleanup already deleted.
+            PipelineStep("clone", step_clone, ephemeral=True),
+            PipelineStep("analyze", step_analyze, restores=("output",)),
+            # Hands `persist` a live ORM instance, which JSONB cannot carry.
+            PipelineStep("execute_tests", step_execute, ephemeral=True),
+            PipelineStep("persist", step_persist, restores=("analysis_id", "created")),
+            PipelineStep("publish_review", step_publish, restores=("comment_posted",)),
             # Always runs, so an early failure cannot leak the checkout.
             PipelineStep("cleanup", step_cleanup, cleanup=True),
         ]
 
         try:
             result = await run_pipeline(steps, context, recorder)
+            if result.rehydrated:
+                context.log(f"resumed with restored context: {', '.join(result.rehydrated)}")
             await recorder.flush_logs(context.logs)
 
             plan.status = result.status
