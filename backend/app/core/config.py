@@ -34,12 +34,38 @@ class Settings(BaseSettings):
     gitlab_webhook_url: str | None = None
     integration_encryption_key: str | None = None
 
+    # Sandbox isolation for untrusted repository code.
+    #
+    # `required` is the default deliberately: repository test files are arbitrary
+    # code, and without a container they run with the worker's environment, which
+    # holds the database URL, the JWT secret and provider tokens. A deployment
+    # that genuinely trusts its repositories can opt out by setting this to
+    # `disabled`, but that has to be a decision rather than an accident.
+    sandbox_policy: str = "required"  # required | preferred | disabled
+    sandbox_image: str = "mcr.microsoft.com/playwright:v1.49.0-jammy"
+    sandbox_memory: str = "2g"
+    sandbox_cpus: str = "2"
+    sandbox_pids_limit: int = 512
+    sandbox_timeout_seconds: int = 900
+    #: Docker network mode. "none" leaves tests unable to reach the database or
+    #: any cloud metadata endpoint. Widen only for suites that need egress.
+    sandbox_network: str = "none"
+
     model_config = SettingsConfigDict(env_file=".env", env_prefix="QAUTOAI_", extra="ignore")
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
         if self.environment == "production" and self.jwt_secret == "change-me-in-production":
             raise ValueError("QAUTOAI_JWT_SECRET must be set in production")
+        if self.sandbox_policy not in {"required", "preferred", "disabled"}:
+            raise ValueError("QAUTOAI_SANDBOX_POLICY must be 'required', 'preferred', or 'disabled'")
+        # Running untrusted repository code on a production host is not something
+        # to arrive at by leaving a variable unset.
+        if self.environment == "production" and self.sandbox_policy != "required":
+            raise ValueError(
+                "QAUTOAI_SANDBOX_POLICY must be 'required' in production; repository test code "
+                "would otherwise execute on the host with access to the worker's credentials"
+            )
         github_credentials = [self.github_oauth_client_id, self.github_oauth_client_secret]
         github_values = [*github_credentials, self.github_oauth_callback_url]
         if any(github_credentials) and not all(github_values):

@@ -20,7 +20,9 @@ from app.workers.pipeline_recorder import DatabaseStepRecorder
 from app.services.github_app import GitHubAppError, installation_access_token
 from app.services.github_oauth import GitHubOAuthError, create_pull_request_comment, decrypt_credentials, repository_full_name
 from app.services.gitlab_oauth import GitLabOAuthError, create_merge_request_note
+from app.core.config import get_settings
 from app.services.repository_analyzer import analyze_repository, generated_test_cases, is_test_path
+from app.services.sandbox import SandboxLimits, SandboxSpec, SandboxUnavailable, select_runtime
 from app.services.webhook_queue import dequeue_webhook_delivery
 
 
@@ -153,34 +155,71 @@ async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple
     test_files = [path for path in root.rglob("*") if path.is_file() and ".git" not in path.parts and is_test_path(path.relative_to(root).as_posix())]
     if not test_files:
         return None, {"executed": False, "reason": "No Playwright test files detected"}
+    settings = get_settings()
+    limits = SandboxLimits(
+        memory=settings.sandbox_memory,
+        cpus=settings.sandbox_cpus,
+        pids=settings.sandbox_pids_limit,
+        timeout_seconds=settings.sandbox_timeout_seconds,
+        network=settings.sandbox_network,
+    )
+    try:
+        sandbox, warning = select_runtime(settings.sandbox_policy, image=settings.sandbox_image, limits=limits)
+    except SandboxUnavailable as exc:
+        # Fail closed: repository code is not executed on the host just because
+        # a container runtime is missing.
+        return None, {"executed": False, "reason": str(exc), "sandbox": "unavailable"}
+
+    isolated = sandbox.runtime == "docker"
+
     binary = root / "node_modules" / ".bin" / "playwright"
     if not binary.exists() and (root / "package-lock.json").exists():
-        install = await asyncio.create_subprocess_exec(
-            "npm", "ci", "--ignore-scripts", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        install_result = await sandbox.run(
+            SandboxSpec(command=["npm", "ci", "--ignore-scripts"]), root
         )
-        _, install_stderr = await install.communicate()
-        if install.returncode != 0:
-            return None, {"executed": False, "reason": f"npm ci failed: {install_stderr.decode('utf-8', errors='replace')[-500:]}"}
+        if not install_result.succeeded:
+            return None, {
+                "executed": False,
+                "reason": f"npm ci failed: {install_result.stderr[-500:]}",
+                "sandbox": sandbox.runtime,
+            }
     if not binary.exists():
         return None, {"executed": False, "reason": "Repository dependencies are not installed; Playwright was not run"}
-    browser_install = await asyncio.create_subprocess_exec(
-        str(binary), "install", "--with-deps", "chromium", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    # Browser installation is skipped under isolation: the sandbox image ships
+    # browsers already, and `--with-deps` installs system packages as root,
+    # which the container deliberately cannot do.
+    if not isolated:
+        browser_install = await asyncio.create_subprocess_exec(
+            str(binary), "install", "--with-deps", "chromium", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        _, browser_stderr = await browser_install.communicate()
+        if browser_install.returncode != 0:
+            return None, {
+                "executed": False,
+                "reason": f"Playwright browser installation failed: {browser_stderr.decode('utf-8', errors='replace')[-500:]}",
+                "sandbox": sandbox.runtime,
+            }
+
+    # The repository's own test files run here. This is the untrusted code, so
+    # it goes through the sandbox rather than a bare subprocess on the host.
+    run_result = await sandbox.run(
+        SandboxSpec(command=["npx", "playwright", "test", "--reporter=json"]), root
     )
-    _, browser_stderr = await browser_install.communicate()
-    if browser_install.returncode != 0:
-        return None, {"executed": False, "reason": f"Playwright browser installation failed: {browser_stderr.decode('utf-8', errors='replace')[-500:]}"}
-    process = await asyncio.create_subprocess_exec(
-        str(binary), "test", "--reporter=json", cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    stdout, stderr = await process.communicate()
+    if run_result.timed_out:
+        return None, {
+            "executed": False,
+            "reason": run_result.stderr,
+            "sandbox": sandbox.runtime,
+            "timed_out": True,
+        }
     try:
-        report = json.loads(stdout.decode("utf-8"))
+        report = json.loads(run_result.stdout)
     except (UnicodeDecodeError, json.JSONDecodeError):
         report = {}
     total, passed, failed, skipped = playwright_counts(report if isinstance(report, dict) else {})
     execution = Execution(
         project_id=project_id,
-        status="passed" if process.returncode == 0 else "failed",
+        status="passed" if run_result.succeeded else "failed",
         total_tests=total,
         passed_tests=passed,
         failed_tests=failed,
@@ -195,7 +234,9 @@ async def execute_playwright(project_id: UUID, branch: str, root: Path) -> tuple
         "total_tests": total,
         "passed_tests": passed,
         "failed_tests": failed,
-        "stderr": stderr.decode("utf-8", errors="replace")[-1000:] if process.returncode else None,
+        "stderr": run_result.stderr[-1000:] if not run_result.succeeded else None,
+        "sandbox": sandbox.runtime,
+        "isolated": isolated,
     }
 
 
