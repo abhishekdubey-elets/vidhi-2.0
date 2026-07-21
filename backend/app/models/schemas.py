@@ -202,30 +202,6 @@ class AITestGenerationResult(BaseModel):
     created_test_cases: list[TestCaseRead]
 
 
-class WebsiteScanCreate(BaseModel):
-    url: str = Field(min_length=1)
-    max_pages: int = Field(default=50, ge=1, le=250)
-    max_depth: int = Field(default=4, ge=0, le=10)
-
-
-class WebsiteScanRead(ORMModel):
-    id: UUID
-    project_id: UUID
-    url: str
-    status: str
-    pages_crawled: int
-    forms_detected: int
-    buttons_detected: int
-    dropdowns_detected: int
-    workflows_detected: int
-    user_flow_graph: dict
-    application_map: dict
-    coverage_map: dict
-    errors: list
-    created_at: datetime
-    updated_at: datetime
-
-
 class OpenAPIImportRequest(BaseModel):
     url: str | None = None
     content: str | None = None
@@ -468,6 +444,17 @@ class ExecutionPlanRead(ORMModel):
     updated_at: datetime
 
 
+class QualityScoreRead(ORMModel):
+    id: UUID
+    plan_id: UUID | None = None
+    project_id: UUID
+    score: int
+    band: str
+    components: dict
+    summary: str | None = None
+    created_at: datetime
+
+
 class ExecutionPlanDetailRead(ExecutionPlanRead):
     """Adds the analysis blobs and the plan's steps and sandbox sessions."""
 
@@ -476,6 +463,7 @@ class ExecutionPlanDetailRead(ExecutionPlanRead):
     selection: dict
     steps: list[ExecutionStepRead] = []
     sandbox_sessions: list[SandboxSessionRead] = []
+    quality: QualityScoreRead | None = None
 
 
 class TimelineEntryRead(BaseModel):

@@ -33,11 +33,6 @@ export const BugTrendChart = dynamic(
   { ssr: false, loading: chartFallback(220) }
 );
 
-export const CoverageTrendChart = dynamic(
-  () => import("@/components/charts").then((mod) => mod.CoverageTrendChart),
-  { ssr: false, loading: chartFallback(220) }
-);
-
 export const DistributionBarChart = dynamic(
   () => import("@/components/charts").then((mod) => mod.DistributionBarChart),
   { ssr: false, loading: chartFallback(240) }

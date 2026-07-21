@@ -130,12 +130,6 @@ export function Topbar({
               </Link>
             </DropdownItem>
             <DropdownItem asChild>
-              <Link href={"/scanner" as Route}>
-                <Search />
-                Scan a website
-              </Link>
-            </DropdownItem>
-            <DropdownItem asChild>
               <Link href={"/api-testing" as Route}>
                 <Plus />
                 Import an OpenAPI spec

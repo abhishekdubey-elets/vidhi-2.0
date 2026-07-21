@@ -13,7 +13,16 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from app.db.models import AIAnalysis, Execution, ExecutionPlan, Integration, Repository, TestCase, WebhookDelivery
+from app.db.models import (
+    AIAnalysis,
+    Execution,
+    ExecutionPlan,
+    Integration,
+    QualityScore,
+    Repository,
+    TestCase,
+    WebhookDelivery,
+)
 from app.db.session import SessionLocal
 from app.services.pipeline import PipelineContext, PipelineStep, run_pipeline
 from app.workers.pipeline_recorder import DatabaseStepRecorder, SandboxSessionRecorder
@@ -21,9 +30,27 @@ from app.services.github_app import GitHubAppError, installation_access_token
 from app.services.github_oauth import GitHubOAuthError, create_pull_request_comment, decrypt_credentials, repository_full_name
 from app.services.gitlab_oauth import GitLabOAuthError, create_merge_request_note
 from app.core.config import get_settings
-from app.services.repository_analyzer import analyze_repository, generated_test_cases, is_test_path
+from app.services.dependency_graph import build_dependency_graph
+from app.services.impact_analysis import analyze_impact
+from app.services.pr_review import compose_pr_review
+from app.services.quality_score import score_quality
+from app.services.repository_analyzer import (
+    analyze_repository,
+    generated_test_cases,
+    generated_test_cases_for_gaps,
+    is_test_path,
+)
 from app.services.sandbox import SandboxLimits, SandboxSpec, SandboxUnavailable, select_runtime
+from app.services.test_selection import select_tests
 from app.services.webhook_queue import dequeue_webhook_delivery
+
+# Source files read into the dependency graph. Bounded so a large monorepo
+# cannot exhaust memory inside a webhook handler; anything skipped by the cap is
+# simply absent from the graph, never guessed at.
+SOURCE_EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+IGNORED_DIRS = {".git", "node_modules", ".next", "dist", "build", "__pycache__", ".venv", "venv"}
+MAX_SOURCE_FILES = 4000
+MAX_SOURCE_BYTES = 400_000
 
 
 def delivery_branch(delivery: WebhookDelivery, repository: Repository) -> str:
@@ -105,6 +132,124 @@ def local_analysis(repository: Repository, branch: str, root: Path) -> dict:
     )
 
 
+def read_source_contents(root: Path) -> dict[str, str]:
+    """
+    Read the repository's source files into a `{relative_path: contents}` map for
+    the dependency graph. Bounded, and only decodable text is included — a binary
+    or oversized file is skipped rather than corrupting the graph.
+    """
+    contents: dict[str, str] = {}
+    for file_path in root.rglob("*"):
+        if len(contents) >= MAX_SOURCE_FILES:
+            break
+        if not file_path.is_file() or file_path.suffix not in SOURCE_EXTENSIONS:
+            continue
+        if any(part in IGNORED_DIRS for part in file_path.parts):
+            continue
+        try:
+            if file_path.stat().st_size > MAX_SOURCE_BYTES:
+                continue
+            contents[file_path.relative_to(root).as_posix()] = file_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+    return contents
+
+
+def changed_files_from_payload(delivery: WebhookDelivery) -> tuple[list[str], str | None]:
+    """
+    Extract changed file paths and the head commit SHA from a webhook payload.
+
+    Push events carry per-commit `added`/`modified`/`removed` lists, so nothing
+    has to be inferred. Pull/merge request payloads do not, so this returns an
+    empty file list for them and the caller falls back to a git diff.
+    """
+    payload = delivery.payload if isinstance(delivery.payload, dict) else {}
+    files: set[str] = set()
+
+    def collect(commit: object) -> None:
+        if not isinstance(commit, dict):
+            return
+        for key in ("added", "modified", "removed"):
+            for entry in commit.get(key) or []:
+                if isinstance(entry, str) and entry:
+                    files.add(entry.replace("\\", "/"))
+
+    if delivery.provider == "github":
+        pull_request = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+        head = pull_request.get("head") if isinstance(pull_request.get("head"), dict) else {}
+        head_commit = payload.get("head_commit") if isinstance(payload.get("head_commit"), dict) else {}
+        head_sha = head.get("sha") or payload.get("after") or head_commit.get("id")
+        for commit in payload.get("commits") or []:
+            collect(commit)
+        collect(head_commit)
+    else:
+        attributes = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
+        last_commit = attributes.get("last_commit") if isinstance(attributes.get("last_commit"), dict) else {}
+        head_sha = payload.get("checkout_sha") or payload.get("after") or last_commit.get("id")
+        for commit in payload.get("commits") or []:
+            collect(commit)
+
+    return sorted(files), (str(head_sha) if head_sha else None)
+
+
+def _base_ref(delivery: WebhookDelivery) -> str | None:
+    """The branch a pull/merge request targets, for a diff-based change set."""
+    payload = delivery.payload if isinstance(delivery.payload, dict) else {}
+    if delivery.provider == "github":
+        pull_request = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+        base = pull_request.get("base") if isinstance(pull_request.get("base"), dict) else {}
+        ref = base.get("ref")
+        return str(ref) if ref else None
+    attributes = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
+    ref = attributes.get("target_branch")
+    return str(ref) if ref else None
+
+
+async def git_changed_files(
+    repository: Repository, provider: str, token: str, base_ref: str, root: Path
+) -> list[str]:
+    """
+    Changed files for a pull request, computed from the checkout by fetching the
+    base branch and diffing it against HEAD.
+
+    Best-effort: a shallow clone may not share history with the base, so a
+    two-dot diff is used (tree vs tree), which always resolves. Any failure
+    returns an empty list, and the caller treats an unknown change set as a
+    reason to run the full suite rather than guess.
+    """
+    user = "x-access-token" if provider == "github" else "oauth2"
+    authorization = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+    host = urlparse(repository.url).hostname
+    if not host:
+        return []
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {authorization}",
+        }
+    )
+    try:
+        fetch = await asyncio.create_subprocess_exec(
+            "git", "fetch", "--depth", "1", "origin", base_ref,
+            cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=environment,
+        )
+        _, fetch_err = await fetch.communicate()
+        if fetch.returncode != 0:
+            return []
+        diff = await asyncio.create_subprocess_exec(
+            "git", "diff", "--name-only", "FETCH_HEAD", "HEAD",
+            cwd=str(root), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=environment,
+        )
+        stdout, _ = await diff.communicate()
+        if diff.returncode != 0:
+            return []
+    except OSError:
+        return []
+    return sorted({line.strip().replace("\\", "/") for line in stdout.decode("utf-8", errors="replace").splitlines() if line.strip()})
+
+
 def review_reference(delivery: WebhookDelivery) -> tuple[int, int] | None:
     payload = delivery.payload if isinstance(delivery.payload, dict) else {}
     if delivery.provider == "github":
@@ -152,11 +297,28 @@ def playwright_counts(report: dict) -> tuple[int, int, int, int]:
 
 
 async def execute_playwright(
-    project_id: UUID, branch: str, root: Path, plan_id: UUID | None = None
+    project_id: UUID,
+    branch: str,
+    root: Path,
+    plan_id: UUID | None = None,
+    selected_paths: list[str] | None = None,
 ) -> tuple[Execution | None, dict]:
     test_files = [path for path in root.rglob("*") if path.is_file() and ".git" not in path.parts and is_test_path(path.relative_to(root).as_posix())]
     if not test_files:
         return None, {"executed": False, "reason": "No Playwright test files detected"}
+
+    # Targeted run: intersect the selected paths with the specs Playwright can
+    # actually run. If the selection names only non-Playwright tests (cypress,
+    # pytest), fall back to the whole suite — an empty targeted run would report
+    # success without having verified anything.
+    targeted_specs: list[str] = []
+    if selected_paths:
+        selected_set = {path.replace("\\", "/") for path in selected_paths}
+        targeted_specs = [
+            path.relative_to(root).as_posix()
+            for path in test_files
+            if path.relative_to(root).as_posix() in selected_set
+        ]
     settings = get_settings()
     limits = SandboxLimits(
         memory=settings.sandbox_memory,
@@ -213,9 +375,10 @@ async def execute_playwright(
         if sessions
         else None
     )
-    run_result = await sandbox.run(
-        SandboxSpec(command=["npx", "playwright", "test", "--reporter=json"]), root
-    )
+    command = ["npx", "playwright", "test", "--reporter=json"]
+    if targeted_specs:
+        command += targeted_specs
+    run_result = await sandbox.run(SandboxSpec(command=command), root)
     if sessions:
         await sessions.finish(
             session_id,
@@ -252,9 +415,12 @@ async def execute_playwright(
         "total_tests": total,
         "passed_tests": passed,
         "failed_tests": failed,
+        "skipped_tests": skipped,
         "stderr": run_result.stderr[-1000:] if not run_result.succeeded else None,
         "sandbox": sandbox.runtime,
         "isolated": isolated,
+        "scope": "targeted" if targeted_specs else "full",
+        "spec_files_run": len(targeted_specs) if targeted_specs else len(test_files),
     }
 
 
@@ -352,16 +518,96 @@ async def process_delivery(delivery_id: UUID) -> None:
             # reads it, and on resume this row is the only copy left.
             return {"output": output, "counts": output.get("counts", {})}
 
+        async def step_impact(ctx: PipelineContext) -> dict:
+            # What changed, what it touches, and which tests are worth running.
+            # The dependency graph is built from the checkout the clone produced,
+            # so every edge is real; the change set comes from the webhook payload
+            # (push) or a git diff against the base branch (pull request).
+            contents = read_source_contents(checkout)
+            graph = build_dependency_graph(contents)
+            changed, head_sha = changed_files_from_payload(delivery)
+            change_source = "webhook_payload"
+            if not changed:
+                base_ref = _base_ref(delivery)
+                if base_ref:
+                    changed = await git_changed_files(
+                        repository, delivery.provider, ctx.require("token"), base_ref, checkout
+                    )
+                    change_source = f"git_diff_vs_{base_ref}" if changed else "undetermined"
+                else:
+                    change_source = "undetermined"
+
+            impact = analyze_impact(changed, graph, contents)
+            test_files = [
+                path.relative_to(checkout).as_posix()
+                for path in checkout.rglob("*")
+                if path.is_file()
+                and ".git" not in path.parts
+                and is_test_path(path.relative_to(checkout).as_posix())
+            ]
+            # No history signals are passed: we do not store per-test failure
+            # counts yet, and inventing them would be a fabricated ranking.
+            plan_selection = select_tests(impact, test_files)
+
+            impact_dict = impact.to_dict()
+            # The graph is stored in its own column, so drop the copy nested in
+            # the impact document rather than persisting it twice.
+            graph_dict = impact_dict.pop("dependency_graph", graph.to_dict())
+            selection_dict = plan_selection.to_dict()
+            selected_paths = [item.path for item in plan_selection.selected]
+
+            plan.impact = impact_dict
+            plan.dependency_graph = graph_dict
+            plan.selection = selection_dict
+            plan.strategy = plan_selection.strategy
+            plan.risk_score = impact.risk_score
+            plan.risk_band = impact.risk_band
+            if head_sha:
+                plan.commit_sha = head_sha
+            await session.commit()
+
+            ctx.set("impact", impact_dict)
+            ctx.set("selection", selection_dict)
+            ctx.set("strategy", plan_selection.strategy)
+            ctx.set("commit_sha", head_sha)
+            ctx.set("selected_test_paths", selected_paths)
+            ctx.log(
+                f"impact: {impact.risk_band} risk ({impact.risk_score}); "
+                f"strategy '{plan_selection.strategy}'; selected {len(selected_paths)} of {len(test_files)} tests; "
+                f"{len(selection_dict.get('gaps', []))} coverage gaps; change set via {change_source}"
+            )
+            return {
+                "strategy": plan_selection.strategy,
+                "risk_score": impact.risk_score,
+                "risk_band": impact.risk_band,
+                "commit_sha": head_sha,
+                "changed_files_source": change_source,
+                "changed_files_count": len(changed),
+                "selected_test_paths": selected_paths,
+                "selection": selection_dict,
+                "impact": impact_dict,
+            }
+
         async def step_execute(ctx: PipelineContext) -> dict:
-            execution, execution_result = await execute_playwright(delivery.project_id, branch, checkout, plan.id)
+            # Only a targeted plan narrows the run; "full"/"none" run everything so
+            # a run never silently verifies less than the selector intended.
+            strategy = ctx.get("strategy")
+            selected = ctx.get("selected_test_paths") if strategy == "targeted" else None
+            execution, execution_result = await execute_playwright(
+                delivery.project_id, branch, checkout, plan.id, selected
+            )
             ctx.set("execution", execution)
             ctx.set("execution_result", execution_result)
             return execution_result
 
         async def step_persist(ctx: PipelineContext) -> dict:
-            # One commit covering analysis, generated cases and the execution,
-            # matching the transaction boundary this worker has always used.
+            # One commit covering analysis, generated cases, the execution and the
+            # quality score, matching the transaction boundary this worker has
+            # always used.
             output = ctx.require("output")
+            selection = ctx.get("selection") or {}
+            impact = ctx.get("impact") or {}
+            execution_result = ctx.get("execution_result") or {}
             analysis = AIAnalysis(
                 project_id=delivery.project_id,
                 kind=f"{delivery.provider}_webhook_analysis",
@@ -371,33 +617,77 @@ async def process_delivery(delivery_id: UUID) -> None:
             session.add(analysis)
             existing = await session.execute(select(TestCase).where(TestCase.project_id == delivery.project_id))
             keys = {case.source_trace.get("dedupe_key") for case in existing.scalars().all() if isinstance(case.source_trace, dict)}
+
+            # Draft cases from detected routes/endpoints, plus cases aimed at the
+            # coverage gaps the selector found — impacted modules with no test.
+            gap_cases = generated_test_cases_for_gaps(
+                selection.get("gaps", []),
+                repository_id=str(repository.id),
+                repository_url=repository.url,
+                branch=branch,
+            )
             created = 0
-            for case_payload in generated_test_cases(output):
-                if case_payload["source_trace"]["dedupe_key"] in keys:
+            gap_created = 0
+            for case_payload in [*generated_test_cases(output), *gap_cases]:
+                key = case_payload["source_trace"]["dedupe_key"]
+                if key in keys:
                     continue
+                keys.add(key)  # guard against duplicates within this same batch
                 session.add(TestCase(project_id=delivery.project_id, **case_payload))
                 created += 1
+                if case_payload["source_trace"].get("kind") == "coverage_gap":
+                    gap_created += 1
+
             execution = ctx.get("execution")
             if execution:
                 session.add(execution)
+
+            # Quality is measured only from real signals: the execution result,
+            # the coverage gaps and the change risk. When tests did not run, the
+            # score says so rather than inventing a pass rate.
+            quality = score_quality(
+                execution_result=execution_result, selection=selection, impact=impact
+            )
+            session.add(
+                QualityScore(
+                    plan_id=plan.id,
+                    project_id=delivery.project_id,
+                    score=quality.score,
+                    band=quality.band,
+                    components=quality.components,
+                    summary=quality.summary,
+                )
+            )
             await session.commit()
 
             ctx.set("analysis_id", str(analysis.id))
             ctx.set("created", created)
+            ctx.set("quality", quality.to_dict())
             if execution is not None:
                 plan.execution_id = execution.id
                 await session.commit()
-            return {"created_test_cases": created, "analysis_id": str(analysis.id)}
+            return {
+                "created_test_cases": created,
+                "coverage_gap_tests": gap_created,
+                "analysis_id": str(analysis.id),
+                "quality": quality.to_dict(),
+            }
 
         async def step_publish(ctx: PipelineContext) -> dict:
+            # A structured, multi-section review composed entirely from this run's
+            # real results — impact, selection, execution, quality and the drafts
+            # created. Nothing is asserted that the pipeline did not produce.
             output = ctx.require("output")
             execution_result = ctx.require("execution_result")
-            execution_summary = (
-                f" Playwright executed {execution_result['total_tests']} tests with {execution_result['failed_tests']} failures."
-                if execution_result["executed"]
-                else f" Playwright was not run: {execution_result['reason']}."
+            comment = compose_pr_review(
+                branch=branch,
+                analysis=output,
+                impact=ctx.get("impact") or {},
+                selection=ctx.get("selection") or {},
+                execution_result=execution_result,
+                quality=ctx.get("quality") or {},
+                created_test_cases=int(ctx.get("created") or 0),
             )
-            comment = f"QAutoAI re-analyzed `{branch}`. Detected {output['counts']['routes_detected']} routes and {output['counts']['api_endpoints_detected']} API endpoints; created {ctx.get('created')} new draft test cases.{execution_summary}"
             reference = review_reference(delivery)
             if reference:
                 if delivery.provider == "github":
@@ -405,7 +695,7 @@ async def process_delivery(delivery_id: UUID) -> None:
                 else:
                     await create_merge_request_note(ctx.get("token"), reference[0], reference[1], comment)
             ctx.set("comment_posted", bool(reference))
-            return {"comment_posted": bool(reference)}
+            return {"comment_posted": bool(reference), "review": comment}
 
         async def step_cleanup(ctx: PipelineContext) -> dict:
             shutil.rmtree(checkout, ignore_errors=True)
@@ -420,9 +710,15 @@ async def process_delivery(delivery_id: UUID) -> None:
             # The checkout is a temp directory that cleanup already deleted.
             PipelineStep("clone", step_clone, ephemeral=True),
             PipelineStep("analyze", step_analyze, restores=("output",)),
+            # Change set -> dependency graph -> impact -> which tests to run.
+            PipelineStep(
+                "impact",
+                step_impact,
+                restores=("impact", "selection", "strategy", "commit_sha", "selected_test_paths"),
+            ),
             # Hands `persist` a live ORM instance, which JSONB cannot carry.
             PipelineStep("execute_tests", step_execute, ephemeral=True),
-            PipelineStep("persist", step_persist, restores=("analysis_id", "created")),
+            PipelineStep("persist", step_persist, restores=("analysis_id", "created", "quality")),
             PipelineStep("publish_review", step_publish, restores=("comment_posted",)),
             # Always runs, so an early failure cannot leak the checkout.
             PipelineStep("cleanup", step_cleanup, cleanup=True),
@@ -440,12 +736,18 @@ async def process_delivery(delivery_id: UUID) -> None:
             plan.error_message = result.error
 
             if result.succeeded:
+                quality = context.get("quality") or {}
                 delivery.status = "completed"
                 delivery.result = {
                     "branch": branch,
                     "created_test_cases": context.get("created", 0),
                     "analysis_id": context.get("analysis_id"),
                     "execution": context.get("execution_result"),
+                    "strategy": context.get("strategy"),
+                    "risk_score": plan.risk_score,
+                    "risk_band": plan.risk_band,
+                    "quality_score": quality.get("score"),
+                    "quality_band": quality.get("band"),
                     "comment_posted": bool(context.get("comment_posted")),
                     "plan_id": str(plan.id),
                 }

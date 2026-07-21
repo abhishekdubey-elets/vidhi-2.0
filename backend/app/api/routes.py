@@ -17,6 +17,7 @@ from app.db.models import (
     ExecutionLog,
     ExecutionPlan,
     ExecutionStep,
+    QualityScore,
     SandboxSession,
     AIAnalysis,
     BugReport,
@@ -32,7 +33,6 @@ from app.db.models import (
     Screenshot,
     TestCase,
     User,
-    WebsiteScan,
     WebhookDelivery,
     WorkflowPipeline,
 )
@@ -50,6 +50,7 @@ from app.models.schemas import (
     ExecutionLogPage,
     ExecutionLogRead,
     ExecutionPlanDetailRead,
+    QualityScoreRead,
     ExecutionPlanPage,
     ExecutionPlanRead,
     ExecutionRead,
@@ -86,13 +87,10 @@ from app.models.schemas import (
     TestCaseRead,
     TimelineEntryRead,
     UserRead,
-    WebsiteScanCreate,
-    WebsiteScanRead,
     WorkflowPipelineCreate,
     WorkflowPipelineRead,
 )
 from app.services.openapi_importer import OpenAPIImportError, iter_operations, load_openapi_document, test_cases_for_operation
-from app.services.scanner import WebsiteScanner
 from app.services.github_oauth import (
     GitHubOAuthError,
     authorization_url as github_authorization_url,
@@ -1050,49 +1048,6 @@ async def generate_tests(
     )
 
 
-@router.post("/projects/{project_id}/scanner/website", response_model=WebsiteScanRead, status_code=status.HTTP_201_CREATED)
-async def scan_website(
-    project_id: UUID,
-    payload: WebsiteScanCreate,
-    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
-    session: AsyncSession = Depends(get_session),
-) -> WebsiteScanRead:
-    return await create_website_scan(project_id, payload, principal, session)
-
-
-@router.get("/projects/{project_id}/website-scans", response_model=list[WebsiteScanRead])
-async def list_website_scans(
-    project_id: UUID,
-    principal: Principal = Depends(get_current_principal),
-    session: AsyncSession = Depends(get_session),
-) -> list[WebsiteScanRead]:
-    await ensure_project(session, project_id, principal.organization_id)
-    result = await session.execute(
-        select(WebsiteScan).where(WebsiteScan.project_id == project_id).order_by(WebsiteScan.created_at.desc())
-    )
-    return [WebsiteScanRead.model_validate(row) for row in result.scalars().all()]
-
-
-@router.post("/projects/{project_id}/website-scans", response_model=WebsiteScanRead, status_code=status.HTTP_201_CREATED)
-async def create_website_scan(
-    project_id: UUID,
-    payload: WebsiteScanCreate,
-    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
-    session: AsyncSession = Depends(get_session),
-) -> WebsiteScanRead:
-    await ensure_project(session, project_id, principal.organization_id)
-    try:
-        result = await WebsiteScanner().scan(str(payload.url), max_pages=payload.max_pages, max_depth=payload.max_depth)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-
-    scan = WebsiteScan(project_id=project_id, url=str(payload.url), **result)
-    session.add(scan)
-    await session.commit()
-    await session.refresh(scan)
-    return WebsiteScanRead.model_validate(scan)
-
-
 @router.get("/projects/{project_id}/workflow-pipelines", response_model=list[WorkflowPipelineRead])
 async def list_workflow_pipelines(
     project_id: UUID,
@@ -1715,9 +1670,17 @@ async def get_execution_plan(
         select(SandboxSession).where(SandboxSession.plan_id == plan_id).order_by(SandboxSession.created_at.asc())
     )
 
+    quality = await session.scalar(
+        select(QualityScore)
+        .where(QualityScore.plan_id == plan_id)
+        .order_by(QualityScore.created_at.desc())
+        .limit(1)
+    )
+
     detail = ExecutionPlanDetailRead.model_validate(plan)
     detail.steps = [ExecutionStepRead.model_validate(row) for row in steps.all()]
     detail.sandbox_sessions = [SandboxSessionRead.model_validate(row) for row in sandboxes.all()]
+    detail.quality = QualityScoreRead.model_validate(quality) if quality else None
     return detail
 
 

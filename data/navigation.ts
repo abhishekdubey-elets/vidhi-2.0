@@ -4,7 +4,6 @@ import {
   Eye,
   FileBarChart,
   GitPullRequest,
-  Globe2,
   LayoutDashboard,
   Network,
   Play,
@@ -59,14 +58,6 @@ export const navSections: NavSection[] = [
         description: "Generate test cases from natural language requirements",
         keywords: ["ai", "generate", "llm", "openai", "scenarios"],
         shortcut: "G then A"
-      },
-      {
-        label: "Website Scanner",
-        href: "/scanner",
-        icon: Globe2,
-        description: "Crawl an application and map pages, forms and flows",
-        keywords: ["crawl", "spider", "coverage", "sitemap", "explore"],
-        shortcut: "G then W"
       },
       {
         label: "API Testing",

@@ -22,7 +22,6 @@ import { cn } from "@/lib/utils";
 import { formatNumber } from "@/lib/format";
 import type {
   BugTrendPoint,
-  CoverageTrendPoint,
   DistributionPoint,
   ExecutionTrendPoint
 } from "@/lib/analytics";
@@ -243,36 +242,6 @@ export function BugTrendChart({
         />
         <Line type="monotone" dataKey="opened" name="Opened" stroke="hsl(var(--danger))" strokeWidth={2} dot={false} />
       </AreaChart>
-    </ChartFrame>
-  );
-}
-
-/* -- Coverage -------------------------------------------------------------- */
-
-export function CoverageTrendChart({
-  data,
-  height = 220,
-  className
-}: {
-  data: CoverageTrendPoint[];
-  height?: number;
-  className?: string;
-}) {
-  return (
-    <ChartFrame height={height} className={className}>
-      <LineChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
-        <CartesianGrid stroke={gridStroke} vertical={false} strokeDasharray="3 3" />
-        <XAxis dataKey="label" {...axisStyle} minTickGap={20} />
-        <YAxis {...axisStyle} width={48} domain={[0, 100]} unit="%" />
-        <Tooltip
-          content={<ChartTooltip valueFormatter={(value) => `${value}%`} />}
-          cursor={{ stroke: gridStroke }}
-        />
-        <Legend wrapperStyle={legendStyle} iconType="circle" iconSize={7} />
-        <Line type="monotone" dataKey="pages" name="Pages" stroke="hsl(var(--chart-1))" strokeWidth={2} dot={{ r: 2.5 }} connectNulls />
-        <Line type="monotone" dataKey="forms" name="Forms" stroke="hsl(var(--chart-2))" strokeWidth={2} dot={{ r: 2.5 }} connectNulls />
-        <Line type="monotone" dataKey="buttons" name="Buttons" stroke="hsl(var(--chart-3))" strokeWidth={2} dot={{ r: 2.5 }} connectNulls />
-      </LineChart>
     </ChartFrame>
   );
 }

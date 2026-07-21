@@ -1,4 +1,4 @@
-import type { BugReport, Execution, TestCase, WebsiteScan } from "@/lib/api/types";
+import type { BugReport, Execution, TestCase } from "@/lib/api/types";
 
 /**
  * Derived analytics.
@@ -152,33 +152,6 @@ export function buildBrowserDistribution(executions: Execution[]): DistributionP
   return Array.from(counts.entries())
     .map(([name, value]) => ({ name, value }))
     .sort((left, right) => right.value - left.value);
-}
-
-export type CoverageTrendPoint = {
-  date: string;
-  label: string;
-  pages: number | null;
-  forms: number | null;
-  buttons: number | null;
-};
-
-/**
- * Coverage over time from each stored scan's `coverage_map`. One point per
- * scan, not per day — scans are discrete events and interpolating between them
- * would imply measurements that never happened.
- */
-export function buildCoverageTrend(scans: WebsiteScan[], limit = 20): CoverageTrendPoint[] {
-  return [...scans]
-    .filter((scan) => scan.coverage_map && Object.keys(scan.coverage_map).length > 0)
-    .sort((left, right) => new Date(left.created_at).getTime() - new Date(right.created_at).getTime())
-    .slice(-limit)
-    .map((scan) => ({
-      date: scan.created_at,
-      label: new Date(scan.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }),
-      pages: scan.coverage_map.pages?.percent ?? null,
-      forms: scan.coverage_map.forms?.percent ?? null,
-      buttons: scan.coverage_map.buttons?.percent ?? null
-    }));
 }
 
 /**

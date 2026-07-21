@@ -160,8 +160,7 @@ export default function ApiTestingPage() {
   const importSpec = useMutation(async () => {
     let targetProjectId = projectId;
     if (!targetProjectId) {
-      // Match the scanner's behaviour — a first import should not require a
-      // separate project-creation step.
+      // A first import should not require a separate project-creation step.
       const created = await createProject({
         name: mode === "url" ? hostnameOf(specUrl) : "API testing project",
         base_url: mode === "url" ? specUrl : null,

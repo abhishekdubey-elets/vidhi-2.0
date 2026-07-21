@@ -12,10 +12,10 @@ import {
   FileBarChart,
   FlaskConical,
   GitBranch,
-  Globe2,
   Play,
   Server,
   Sparkles,
+  Workflow,
   TriangleAlert
 } from "lucide-react";
 import { useWorkspace } from "@/components/providers/workspace-provider";
@@ -25,21 +25,22 @@ import {
   keys,
   listAiAnalysis,
   listBugReports,
+  listExecutionPlans,
   listExecutions,
   listReleaseReports,
   listRepositories,
-  listTestCases,
-  listWebsiteScans
+  listTestCases
 } from "@/lib/api/endpoints";
 import type {
   AIAnalysis,
   BugReport,
   DashboardMetrics,
   Execution,
+  ExecutionPlan,
+  Page,
   ReleaseReport,
   Repository,
-  TestCase,
-  WebsiteScan
+  TestCase
 } from "@/lib/api/types";
 import {
   buildBrowserDistribution,
@@ -81,7 +82,7 @@ import {
  * Executive overview.
  *
  * `/dashboard` returns lifetime totals only, so every trend on this page is
- * aggregated client-side from the executions, bug reports and scans the API
+ * aggregated client-side from the executions, bug reports and pipeline runs the API
  * already returns. Where no comparison window exists yet, the delta is omitted
  * rather than rendered as zero.
  */
@@ -112,9 +113,9 @@ export default function DashboardPage() {
     () => listTestCases(projectId!),
     { enabled }
   );
-  const scans = useQuery<WebsiteScan[]>(
-    projectId ? keys.websiteScans(projectId) : null,
-    () => listWebsiteScans(projectId!),
+  const plans = useQuery<Page<ExecutionPlan>>(
+    projectId ? keys.executionPlans(projectId) : null,
+    () => listExecutionPlans(projectId!, { limit: 10 }),
     { enabled }
   );
   const repositories = useQuery<Repository[]>(
@@ -136,7 +137,7 @@ export default function DashboardPage() {
   const executionRows = React.useMemo(() => executions.data ?? [], [executions.data]);
   const bugRows = React.useMemo(() => bugs.data ?? [], [bugs.data]);
   const testCaseRows = React.useMemo(() => testCases.data ?? [], [testCases.data]);
-  const scanRows = React.useMemo(() => scans.data ?? [], [scans.data]);
+  const planRows = React.useMemo(() => plans.data?.items ?? [], [plans.data]);
 
   const executionTrend = React.useMemo(
     () => buildExecutionTrend(executionRows, days),
@@ -166,7 +167,7 @@ export default function DashboardPage() {
   );
 
   const latestExecution = executionRows[0] ?? null;
-  const latestScan = scanRows[0] ?? null;
+  const latestPlan = planRows[0] ?? null;
   const latestReport = reports.data?.[0] ?? null;
   const openBugs = bugRows.filter((bug) => bug.status.toLowerCase() === "open");
 
@@ -175,11 +176,11 @@ export default function DashboardPage() {
     void executions.refetch();
     void bugs.refetch();
     void testCases.refetch();
-    void scans.refetch();
+    void plans.refetch();
     void repositories.refetch();
     void reports.refetch();
     void analyses.refetch();
-  }, [metrics, executions, bugs, testCases, scans, repositories, reports, analyses]);
+  }, [metrics, executions, bugs, testCases, plans, repositories, reports, analyses]);
 
   const blockedProps = {
     authenticated,
@@ -208,14 +209,14 @@ export default function DashboardPage() {
     !loading &&
     metrics.data?.total_executions === 0 &&
     metrics.data?.total_test_cases === 0 &&
-    scanRows.length === 0;
+    planRows.length === 0;
 
   return (
     <>
       <PageHeading
         eyebrow="Overview"
         title={project ? `${project.name} quality overview` : "Dashboard"}
-        description="Aggregated from this project's executions, test cases, scans and reports."
+        description="Aggregated from this project's pipeline runs, executions, test cases and reports."
         meta={
           latestExecution ? (
             <>
@@ -265,7 +266,7 @@ export default function DashboardPage() {
           kind="empty"
           icon={Activity}
           title="No activity recorded yet"
-          description="This project has no test cases, executions or scans. Start by generating tests from a requirement, scanning a live site, or importing an API specification."
+          description="This project has no test cases, executions or pipeline runs. Connect a repository so pushes and pull requests trigger runs automatically, or generate tests from a requirement."
           action={
             <Link
               href={"/generator" as Route}
@@ -277,11 +278,11 @@ export default function DashboardPage() {
           }
           secondaryAction={
             <Link
-              href={"/scanner" as Route}
+              href={"/integrations" as Route}
               className="inline-flex h-9 items-center gap-2 rounded-md border border-border bg-surface-2 px-3.5 text-sm font-medium transition hover:bg-surface-3"
             >
-              <Globe2 className="size-4" />
-              Scan a website
+              <GitBranch className="size-4" />
+              Connect a repository
             </Link>
           }
         />
@@ -567,12 +568,12 @@ export default function DashboardPage() {
                     emptyLabel="Connect a repository"
                   />
                   <SourceRow
-                    icon={Globe2}
-                    label="Website scans"
-                    value={formatNumber(scanRows.length)}
-                    href="/scanner"
-                    empty={scanRows.length === 0}
-                    emptyLabel="Run your first scan"
+                    icon={Workflow}
+                    label="Pipeline runs"
+                    value={formatNumber(plans.data?.total ?? 0)}
+                    href="/pipelines"
+                    empty={(plans.data?.total ?? 0) === 0}
+                    emptyLabel="Awaiting a repository event"
                   />
                   <SourceRow
                     icon={Sparkles}
@@ -593,36 +594,69 @@ export default function DashboardPage() {
                 </CardContent>
               </Card>
 
-              {latestScan ? (
+              {latestPlan ? (
                 <Card>
-                  <CardHeader action={<StatusChip status={latestScan.status} size="sm" />}>
-                    <CardTitle>Latest scan coverage</CardTitle>
-                    <CardDescription className="truncate">{latestScan.url}</CardDescription>
+                  <CardHeader action={<StatusChip status={latestPlan.status} size="sm" />}>
+                    <CardTitle>Latest pipeline run</CardTitle>
+                    <CardDescription className="truncate">
+                      {humanizeToken(latestPlan.trigger)}
+                      {latestPlan.branch ? ` on ${latestPlan.branch}` : ""}
+                    </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3 p-4">
-                    {(["pages", "forms", "buttons", "dropdowns"] as const).map((key) => {
-                      const bucket = latestScan.coverage_map?.[key];
-                      if (!bucket) return null;
-                      return (
-                        <div key={key}>
-                          <div className="mb-1 flex items-center justify-between text-xs">
-                            <span className="capitalize text-muted-foreground">{key}</span>
-                            <span className="tabular text-muted-foreground">
-                              {formatNumber(bucket.covered)}/{formatNumber(bucket.total)}
-                            </span>
-                          </div>
-                          <Progress
-                            value={bucket.percent}
-                            size="sm"
-                            tone={bucket.percent >= 70 ? "success" : bucket.percent >= 40 ? "warning" : "danger"}
-                            label={`${key} coverage`}
-                          />
+                    <dl className="space-y-2 text-xs">
+                      {latestPlan.strategy ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <dt className="text-muted-foreground">Strategy</dt>
+                          <dd className="font-medium">{humanizeToken(latestPlan.strategy)}</dd>
                         </div>
-                      );
-                    })}
-                    <p className="pt-1 text-2xs text-subtle-foreground">
-                      Scanned {formatRelativeTime(latestScan.created_at)} ·{" "}
-                      {formatNumber(latestScan.pages_crawled)} pages crawled
+                      ) : null}
+                      {latestPlan.risk_band ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <dt className="text-muted-foreground">Change risk</dt>
+                          <dd>
+                            <Badge
+                              tone={
+                                latestPlan.risk_band === "high"
+                                  ? "danger"
+                                  : latestPlan.risk_band === "medium"
+                                    ? "warning"
+                                    : "success"
+                              }
+                              size="sm"
+                            >
+                              {humanizeToken(latestPlan.risk_band)}
+                              {latestPlan.risk_score !== null ? ` · ${latestPlan.risk_score}` : ""}
+                            </Badge>
+                          </dd>
+                        </div>
+                      ) : null}
+                      {latestPlan.commit_sha ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <dt className="text-muted-foreground">Commit</dt>
+                          <dd className="font-mono">{formatSha(latestPlan.commit_sha)}</dd>
+                        </div>
+                      ) : null}
+                      {latestPlan.duration_ms !== null ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <dt className="text-muted-foreground">Duration</dt>
+                          <dd className="tabular">{formatDuration(latestPlan.duration_ms / 1000)}</dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                    {latestPlan.error_message ? (
+                      <p className="rounded-md bg-danger/10 px-2.5 py-2 text-2xs leading-4 text-danger">
+                        {latestPlan.error_message}
+                      </p>
+                    ) : null}
+                    <Link
+                      href={`/pipelines/${latestPlan.id}` as Route}
+                      className="flex h-8 items-center justify-center rounded-md border border-border text-xs font-medium text-muted-foreground transition hover:bg-surface-3 hover:text-foreground"
+                    >
+                      View timeline
+                    </Link>
+                    <p className="text-2xs text-subtle-foreground">
+                      Started {formatRelativeTime(latestPlan.created_at)}
                     </p>
                   </CardContent>
                 </Card>

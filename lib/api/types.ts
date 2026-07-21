@@ -252,111 +252,6 @@ export type OpenAPISourceTrace = {
   case?: "success" | "negative" | "validation" | "authentication";
 };
 
-/* -- Website scanner ------------------------------------------------------ */
-
-export type ScanFormInput = {
-  tag: string;
-  type: string;
-  name: string;
-  label: string;
-  required: boolean;
-};
-
-export type ScanButton = {
-  type: string;
-  name: string;
-  text: string;
-};
-
-export type ScanDropdown = {
-  name: string;
-  label: string;
-  required: boolean;
-};
-
-export type ScanForm = {
-  action: string;
-  method: string;
-  inputs: ScanFormInput[];
-  buttons: ScanButton[];
-  dropdowns: ScanDropdown[];
-};
-
-export type ScanPage = {
-  url: string;
-  title: string | null;
-  headings: string[];
-  forms: ScanForm[];
-  buttons: ScanButton[];
-  dropdowns: ScanDropdown[];
-  outbound_links: string[];
-};
-
-export type ScanFlowNode = {
-  id: string;
-  label: string;
-  url: string;
-  forms: number;
-  buttons: number;
-  dropdowns: number;
-  workflows: string[];
-};
-
-export type ScanFlowEdge = {
-  source: string;
-  target: string;
-};
-
-export type CoverageBucket = {
-  covered: number;
-  total: number;
-  percent: number;
-};
-
-/**
- * `workflows` is a bare string list, unlike its five sibling keys which are
- * `CoverageBucket` objects — the backend shape is genuinely asymmetric here.
- */
-export type ScanCoverageMap = {
-  pages?: CoverageBucket;
-  navigation?: CoverageBucket;
-  forms?: CoverageBucket;
-  buttons?: CoverageBucket;
-  dropdowns?: CoverageBucket;
-  workflows?: string[];
-};
-
-/** `status` is absent on transport errors — only HTTP failures carry it. */
-export type ScanError = {
-  url: string;
-  status?: number;
-  message: string;
-};
-
-export type WebsiteScan = {
-  id: UUID;
-  project_id: UUID;
-  url: string;
-  status: string;
-  pages_crawled: number;
-  forms_detected: number;
-  buttons_detected: number;
-  dropdowns_detected: number;
-  workflows_detected: number;
-  user_flow_graph: { nodes?: ScanFlowNode[]; edges?: ScanFlowEdge[] };
-  application_map: { root_url?: string; pages?: ScanPage[] };
-  coverage_map: ScanCoverageMap;
-  errors: ScanError[];
-  created_at: ISODateTime;
-  updated_at: ISODateTime;
-};
-
-export type WebsiteScanCreate = {
-  url: string;
-  max_pages?: number;
-  max_depth?: number;
-};
-
 /* -- Workflow & reports --------------------------------------------------- */
 
 export type WorkflowPipeline = {
@@ -615,12 +510,56 @@ export type ExecutionPlan = {
   updated_at: ISODateTime;
 };
 
+/** The impact analysis blob stored on a plan. Fields are best-effort — a run
+ *  may store a partial document, so consumers guard each key. */
+export type PlanImpact = {
+  changed_files?: string[];
+  summary?: string;
+  risk_score?: number;
+  risk_band?: string;
+  concerns?: Record<string, string[]>;
+  counts?: Record<string, number>;
+  impacted?: Array<{
+    path: string;
+    kind: string;
+    change_type: string;
+    depth: number;
+    risk: number;
+    reasons?: string[];
+  }>;
+};
+
+export type PlanSelection = {
+  strategy?: string;
+  rationale?: string;
+  estimated_seconds_saved?: number;
+  counts?: Record<string, number>;
+  selected?: Array<{ path: string; score: number; confidence: string; reasons?: string[] }>;
+  skipped?: string[];
+  gaps?: Array<{ path: string; kind: string; risk: number; reason: string }>;
+};
+
+export type QualityScore = {
+  id: UUID;
+  plan_id: UUID | null;
+  project_id: UUID;
+  score: number;
+  band: string;
+  components: {
+    components?: Array<{ name: string; value: number; weight: number; detail: string }>;
+    available?: string[];
+  };
+  summary: string | null;
+  created_at: ISODateTime;
+};
+
 export type ExecutionPlanDetail = ExecutionPlan & {
-  impact: Record<string, unknown>;
+  impact: PlanImpact;
   dependency_graph: Record<string, unknown>;
-  selection: Record<string, unknown>;
+  selection: PlanSelection;
   steps: ExecutionStep[];
   sandbox_sessions: SandboxSession[];
+  quality: QualityScore | null;
 };
 
 /** `kind` discriminates how an entry should be rendered. */

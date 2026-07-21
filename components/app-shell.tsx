@@ -54,7 +54,6 @@ function ShellLayout({ children }: { children: React.ReactNode }) {
   useSequenceHotkeys("g", {
     d: () => router.push("/dashboard" as Route),
     a: () => router.push("/generator" as Route),
-    w: () => router.push("/scanner" as Route),
     p: () => router.push("/api-testing" as Route),
     r: () => router.push("/repository-analysis" as Route),
     e: () => router.push("/executions" as Route),

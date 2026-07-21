@@ -42,8 +42,6 @@ import type {
   TestCaseCreate,
   User,
   UUID,
-  WebsiteScan,
-  WebsiteScanCreate,
   WorkflowPipeline,
   WorkflowPipelineCreate
 } from "./types";
@@ -127,18 +125,6 @@ export const listAiAnalysis = (projectId: UUID) =>
   request<AIAnalysis[]>(`/projects/${projectId}/ai-analysis`);
 export const generateTests = (projectId: UUID, body: AITestGenerationRequest) =>
   request<AITestGenerationResult>(`/projects/${projectId}/ai/generate-tests`, { method: "POST", body });
-
-/* -- Website scanner ------------------------------------------------------ */
-
-export const listWebsiteScans = (projectId: UUID) =>
-  request<WebsiteScan[]>(`/projects/${projectId}/website-scans`);
-
-/**
- * Runs the crawl synchronously — the request stays open for the whole scan, so
- * callers should not impose a short timeout.
- */
-export const createWebsiteScan = (projectId: UUID, body: WebsiteScanCreate) =>
-  request<WebsiteScan>(`/projects/${projectId}/website-scans`, { method: "POST", body });
 
 /* -- Workflow & release reports ------------------------------------------- */
 
@@ -231,7 +217,6 @@ export const keys = {
   screenshots: (id: UUID) => `projects/${id}/screenshots`,
   bugReports: (id: UUID) => `projects/${id}/bug-reports`,
   aiAnalysis: (id: UUID) => `projects/${id}/ai-analysis`,
-  websiteScans: (id: UUID) => `projects/${id}/website-scans`,
   pipelines: (id: UUID) => `projects/${id}/workflow-pipelines`,
   releaseReports: (id: UUID) => `projects/${id}/release-reports`,
   repositories: (id: UUID) => `projects/${id}/repositories`,

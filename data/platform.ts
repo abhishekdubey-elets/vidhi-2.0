@@ -1,4 +1,4 @@
-import { Bot, GitBranch, Globe2, LayoutDashboard, Network, ShieldCheck } from "lucide-react";
+import { Bot, GitBranch, LayoutDashboard, Network, ShieldCheck } from "lucide-react";
 
 /**
  * Landing-page feature copy.
@@ -16,12 +16,6 @@ export const features = [
     description:
       "Turn a requirement, user story or defect report into functional, regression, smoke, negative and boundary cases for Playwright, Cypress, Selenium, Jest or manual execution.",
     icon: Bot
-  },
-  {
-    title: "Website scanner",
-    description:
-      "Crawl same-origin pages to map navigation, forms, buttons, dropdowns and workflows, then track coverage against that baseline across scans.",
-    icon: Globe2
   },
   {
     title: "API contract testing",

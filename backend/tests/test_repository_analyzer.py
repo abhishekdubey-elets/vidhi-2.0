@@ -1,4 +1,49 @@
-from app.services.repository_analyzer import analyze_repository, generated_test_cases
+from app.services.repository_analyzer import (
+    analyze_repository,
+    generated_test_cases,
+    generated_test_cases_for_gaps,
+)
+
+
+def test_gap_cases_are_traceable_to_the_coverage_gap_that_motivated_them():
+    gaps = [
+        {"path": "app/services/payments.py", "kind": "service", "risk": 54, "reason": "impacted, untested"},
+        {"path": "components/checkout.tsx", "kind": "component", "risk": 20, "reason": "impacted, untested"},
+    ]
+    cases = generated_test_cases_for_gaps(
+        gaps, repository_id="r1", repository_url="https://x/r.git", branch="feature"
+    )
+
+    assert len(cases) == 2
+    first = cases[0]
+    assert first["status"] == "draft"
+    assert first["source_trace"]["kind"] == "coverage_gap"
+    assert first["source_trace"]["target"] == "app/services/payments.py"
+    assert first["source_trace"]["risk"] == 54
+    # A service gap becomes a high-priority integration draft.
+    assert (first["category"], first["priority"]) == ("integration", "high")
+    # Dedupe keys are unique so the worker's cross-batch dedupe cannot collapse them.
+    assert len({case["source_trace"]["dedupe_key"] for case in cases}) == 2
+
+
+def test_gap_cases_skip_malformed_entries():
+    gaps = [{"kind": "service"}, {"path": ""}, {"path": "a.py", "kind": "util", "risk": 1}]
+    cases = generated_test_cases_for_gaps(
+        gaps, repository_id="r1", repository_url="https://x/r.git", branch="b"
+    )
+    # Only the one well-formed entry survives; the two malformed ones are dropped.
+    assert len(cases) == 1
+    assert cases[0]["source_trace"]["target"] == "a.py"
+
+
+def test_gap_case_limit_bounds_how_many_gaps_are_considered():
+    # Gaps arrive pre-sorted by risk, so slicing the top-N inputs keeps the
+    # highest-risk ones rather than an arbitrary subset.
+    gaps = [{"path": f"m{i}.py", "kind": "util", "risk": 10 - i} for i in range(5)]
+    cases = generated_test_cases_for_gaps(
+        gaps, repository_id="r1", repository_url="https://x/r.git", branch="b", limit=2
+    )
+    assert [case["source_trace"]["target"] for case in cases] == ["m0.py", "m1.py"]
 
 
 def test_analyzer_detects_repository_structure_and_generates_traceable_drafts():

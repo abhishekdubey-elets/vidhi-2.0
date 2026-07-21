@@ -234,3 +234,70 @@ def generated_test_cases(analysis: dict[str, Any]) -> list[dict[str, Any]]:
         add(f"Negative response handling: {target}", "negative", "medium", target, "api_endpoint")
         add(f"Authorization checks: {target}", "security", "high", target, "api_endpoint")
     return cases
+
+
+# How each impacted file kind maps onto a test category and priority. Only kinds
+# a test could meaningfully target appear here; the selector already excludes
+# tests, styles and config from the gap list.
+_GAP_TEST_SHAPE: dict[str, tuple[str, str]] = {
+    "api": ("integration", "high"),
+    "route": ("smoke", "high"),
+    "page": ("smoke", "high"),
+    "service": ("integration", "high"),
+    "model": ("regression", "medium"),
+    "hook": ("functional", "medium"),
+    "component": ("functional", "medium"),
+    "util": ("functional", "low"),
+}
+
+
+def generated_test_cases_for_gaps(
+    gaps: list[dict[str, Any]],
+    *,
+    repository_id: str,
+    repository_url: str,
+    branch: str,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """
+    Draft test cases aimed at coverage gaps — impacted modules the selector found
+    with no existing test referencing them.
+
+    Each case carries the gap's own risk and reason in its `source_trace`, so the
+    draft is traceable to the change that motivated it. Gaps are pre-sorted by
+    risk upstream, so truncating at `limit` keeps the highest-risk ones.
+    """
+    cases: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for gap in gaps[:limit]:
+        path = gap.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        kind = str(gap.get("kind") or "unknown")
+        category, priority = _GAP_TEST_SHAPE.get(kind, ("functional", "medium"))
+        key = f"{repository_id}:{branch}:gap:{path}:{category}"
+        if key in seen:
+            continue
+        seen.add(key)
+        cases.append(
+            {
+                "title": f"Cover impacted {kind}: {path}",
+                "framework": "playwright",
+                "category": category,
+                "priority": priority,
+                "status": "draft",
+                "code": None,
+                "source_trace": {
+                    "kind": "coverage_gap",
+                    "repository_id": repository_id,
+                    "repository_url": repository_url,
+                    "branch": branch,
+                    "target": path,
+                    "target_type": kind,
+                    "risk": gap.get("risk"),
+                    "reason": gap.get("reason"),
+                    "dedupe_key": key,
+                },
+            }
+        )
+    return cases

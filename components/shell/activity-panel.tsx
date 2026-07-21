@@ -3,12 +3,12 @@
 import * as React from "react";
 import Link from "next/link";
 import type { Route } from "next";
-import { Bell, Bug, Globe2, Play, Sparkles } from "lucide-react";
+import { Bell, Bug, Play, Sparkles, Workflow } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/components/providers/workspace-provider";
 import { useQuery } from "@/hooks/use-query";
-import { keys, listAiAnalysis, listBugReports, listExecutions, listWebsiteScans } from "@/lib/api/endpoints";
-import type { AIAnalysis, BugReport, Execution, WebsiteScan } from "@/lib/api/types";
+import { keys, listAiAnalysis, listBugReports, listExecutionPlans, listExecutions } from "@/lib/api/endpoints";
+import type { AIAnalysis, BugReport, Execution, ExecutionPlan, Page } from "@/lib/api/types";
 import { StatusDot } from "@/components/ui/badge";
 import { SkeletonList } from "@/components/ui/skeleton";
 import { Dropdown, DropdownContent, DropdownTrigger } from "@/components/ui/dropdown";
@@ -22,7 +22,7 @@ import { formatRelativeTime, humanizeToken } from "@/lib/format";
 
 type ActivityItem = {
   id: string;
-  kind: "execution" | "scan" | "bug" | "analysis";
+  kind: "execution" | "pipeline" | "bug" | "analysis";
   title: string;
   detail: string;
   timestamp: string;
@@ -34,14 +34,14 @@ type ActivityItem = {
 
 const kindIcon = {
   execution: Play,
-  scan: Globe2,
+  pipeline: Workflow,
   bug: Bug,
   analysis: Sparkles
 } as const;
 
 function buildActivity(
   executions: Execution[] | undefined,
-  scans: WebsiteScan[] | undefined,
+  plans: ExecutionPlan[] | undefined,
   bugs: BugReport[] | undefined,
   analyses: AIAnalysis[] | undefined
 ): ActivityItem[] {
@@ -63,16 +63,17 @@ function buildActivity(
     });
   });
 
-  scans?.slice(0, 5).forEach((scan) => {
+  plans?.slice(0, 5).forEach((plan) => {
+    const failed = plan.status === "failed";
     items.push({
-      id: `scan-${scan.id}`,
-      kind: "scan",
-      title: `Scanned ${scan.pages_crawled} ${scan.pages_crawled === 1 ? "page" : "pages"}`,
-      detail: scan.url,
-      timestamp: scan.created_at,
-      status: scan.status,
-      href: "/scanner",
-      attention: scan.errors.length > 0
+      id: `plan-${plan.id}`,
+      kind: "pipeline",
+      title: failed ? "Pipeline run failed" : `Pipeline ${humanizeToken(plan.status).toLowerCase()}`,
+      detail: [humanizeToken(plan.trigger), plan.branch].filter(Boolean).join(" · "),
+      timestamp: plan.created_at,
+      status: plan.status,
+      href: `/pipelines/${plan.id}`,
+      attention: failed || plan.risk_band === "high"
     });
   });
 
@@ -118,9 +119,9 @@ export function ActivityPanel() {
     () => listExecutions(projectId!),
     { enabled }
   );
-  const scans = useQuery<WebsiteScan[]>(
-    projectId ? keys.websiteScans(projectId) : null,
-    () => listWebsiteScans(projectId!),
+  const plans = useQuery<Page<ExecutionPlan>>(
+    projectId ? keys.executionPlans(projectId) : null,
+    () => listExecutionPlans(projectId!, { limit: 5 }),
     { enabled }
   );
   const bugs = useQuery<BugReport[]>(
@@ -135,12 +136,12 @@ export function ActivityPanel() {
   );
 
   const items = React.useMemo(
-    () => buildActivity(executions.data, scans.data, bugs.data, analyses.data),
-    [executions.data, scans.data, bugs.data, analyses.data]
+    () => buildActivity(executions.data, plans.data?.items, bugs.data, analyses.data),
+    [executions.data, plans.data, bugs.data, analyses.data]
   );
 
   const attentionCount = items.filter((item) => item.attention).length;
-  const loading = enabled && executions.isLoading && scans.isLoading && bugs.isLoading;
+  const loading = enabled && executions.isLoading && plans.isLoading && bugs.isLoading;
 
   return (
     <Dropdown open={open} onOpenChange={setOpen}>
@@ -180,7 +181,7 @@ export function ActivityPanel() {
             <div className="px-4 py-10 text-center">
               <p className="text-sm text-muted-foreground">No activity yet</p>
               <p className="mt-1 text-xs text-subtle-foreground">
-                Runs, scans and analyses will appear here as they happen.
+                Pipeline runs, executions and analyses appear here as they happen.
               </p>
             </div>
           ) : (
@@ -224,8 +225,8 @@ export function ActivityPanel() {
 
         <div className="border-t border-border px-4 py-2.5">
           <p className="text-2xs leading-4 text-subtle-foreground">
-            Composed from this project&apos;s runs, scans and reports. Push notifications require the
-            notifications API.
+            Composed from this project&apos;s pipeline runs, executions and reports. Push notifications
+            require the notifications API.
           </p>
           <Link
             href={"/executions" as Route}

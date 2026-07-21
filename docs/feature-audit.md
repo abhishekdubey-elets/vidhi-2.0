@@ -1,12 +1,13 @@
 # QAutoAI Feature Audit
 
-Current as of **2026-07-20**. Based on code, API routes, database models and
+Current as of **2026-07-21**. Based on code, API routes, database models and
 migrations — not planned product scope. Where something is missing, the
 specific route or worker it needs is named so the gap is actionable.
 
-Verified at the time of writing: 51 API routes, 13 product screens, 16 UI
-primitives, 31 passing backend tests, clean `tsc --noEmit`, clean `next lint`,
-successful production build.
+Verified at the time of writing: 13 product screens, 16 UI primitives, clean
+`tsc --noEmit`, clean `next lint`. Backend: 139 tests pass against PostgreSQL
+(132 without a database, which skips two integration modules). The autonomous
+execution pipeline and the removal of the website scanner are recorded in §7.
 
 ---
 
@@ -16,17 +17,20 @@ successful production build.
 
 - Email/password signup and login, JWT sessions, organization creation on
   signup, RBAC via `require_roles`, and org-scoped access on every route.
-- PostgreSQL schema with 7 Alembic migrations covering users, organizations,
+- PostgreSQL schema with 8 Alembic migrations covering users, organizations,
   memberships, projects, repositories, input sources, test cases, executions,
-  screenshots, videos, bug reports, AI analyses, website scans, integrations,
-  webhook deliveries, workflow pipelines, release reports, notifications,
-  subscriptions, invoices, API keys and logs.
+  screenshots, videos, bug reports, AI analyses, integrations, webhook
+  deliveries, workflow pipelines, release reports, notifications, subscriptions,
+  invoices, API keys, logs, and the execution-pipeline tables (commits, pull
+  requests, execution plans/steps/logs/artifacts, coverage snapshots, quality
+  scores, sandbox sessions, worker jobs). The `website_scans` table is retained
+  for data safety though the scanner feature was removed (§7).
 - Create/list for projects, test cases, executions, bug reports, workflow
   pipelines, release reports and integrations. Delete for projects and
   repositories. Dashboard metrics computed with SQL aggregates.
-- Website crawler: same-origin page discovery, form/button/dropdown extraction,
-  workflow classification, user-flow graph, application map, coverage map and
-  persisted error list.
+- Autonomous execution pipeline (§7): a webhook triggers a resumable, sandbox-
+  isolated run that analyses the change set, selects the tests worth running,
+  executes them, scores quality and posts a structured review back to the PR.
 - OpenAPI 3 / Swagger 2 import from URL or pasted document, with a success,
   validation, negative and authentication case generated per operation.
 - GitHub OAuth and GitHub App: signed callback state, encrypted credentials,
@@ -50,16 +54,16 @@ successful production build.
   menu; **command palette** (`⌘K` / `Ctrl+K`) with subsequence matching over
   screens, projects and actions; `g`-then-key navigation.
 - 13 product screens, all reading authenticated API data: Dashboard, Projects,
-  AI Generator, Website Scanner, API Testing, Repositories, Pull Requests,
-  Executions, Visual Regression, Release Reports, Workflow, Integrations,
-  Settings.
+  AI Generator, API Testing, Repositories, Pull Requests, Pipelines (list and
+  per-run timeline), Executions, Visual Regression, Release Reports, Workflow,
+  Integrations, Settings.
 - Shared data layer: typed client (`lib/api/`), stale-while-revalidate cache
   with in-flight dedupe and targeted invalidation (`hooks/use-query.ts`), and
   client-side search/sort/filter/paginate/select (`hooks/use-data-table.ts`).
 - Client-derived analytics in `lib/analytics.ts` — execution trend, pass-rate
-  trend, bug trend, coverage trend, failures by branch, browser distribution and
-  a composite quality score. All aggregated from records the API genuinely
-  returns, with the derivation surfaced in the UI.
+  trend, bug trend, failures by branch, browser distribution and a composite
+  quality score. All aggregated from records the API genuinely returns, with the
+  derivation surfaced in the UI.
 - Accessibility: every interactive element carries an accessible name, skip link
   to `#main-content`, labelled landmarks, a single visible focus ring, and
   `prefers-reduced-motion` honoured globally.
@@ -96,7 +100,7 @@ endpoint rather than rendering a plausible but empty shell.
 
 | Area | Table | Missing route |
 |---|---|---|
-| Notifications | `notifications` | No route, and no `NotificationRead` schema. The top-bar panel composes a genuine activity feed from executions, scans, bugs and analyses instead. |
+| Notifications | `notifications` | No route, and no `NotificationRead` schema. The top-bar panel composes a genuine activity feed from executions, pipeline runs, bugs and analyses instead. |
 | API keys | `api_keys` | `GET/POST/DELETE /api-keys` |
 | Audit log | `logs` | `GET /logs` |
 | Billing | `subscriptions`, `invoices` | `GET /subscriptions`, `GET /invoices`, plus a payment provider. Stripe columns exist but nothing is wired. |
@@ -221,3 +225,65 @@ Ordered by value per unit of effort.
    drawer genuinely useful.
 6. **Then** billing, API keys and audit log — self-contained CRUD over tables
    that already exist.
+
+---
+
+## 7. Autonomous pipeline and scanner removal (this continuation)
+
+### The pipeline is now end-to-end
+
+A webhook delivery is processed by `qa_worker.process_delivery` as a resumable,
+recorded `ExecutionPlan` of eight steps: authenticate, clone, analyze, **impact**,
+execute, persist, publish, cleanup. Each step is an `ExecutionStep` row; a retry
+resumes rather than restarting, with ephemeral steps (token, clone) re-running and
+completed steps rehydrated from their stored output.
+
+The three analysis engines that previously existed but were never called are now
+wired into the `impact` step:
+
+- **Change set** comes from the webhook payload for pushes (per-commit
+  `added`/`modified`/`removed`) and from a git diff against the base branch for
+  pull requests. When it cannot be determined, the run falls back to the full
+  suite rather than guessing.
+- **`dependency_graph`** is built from the checkout's real imports;
+  **`impact_analysis`** classifies each changed file, walks dependents, and scores
+  regression risk with evidence; **`test_selection`** picks the tests worth
+  running and lists coverage gaps. All three are persisted on the plan
+  (`impact`, `dependency_graph`, `selection`, `strategy`, `risk_score`,
+  `risk_band`, `commit_sha`) and surfaced in the UI.
+- **Execution** runs only the selected subset when the strategy is targeted,
+  intersected with the specs Playwright can actually run; it never narrows to
+  nothing.
+
+### The four gaps closed
+
+- **Generates missing tests from coverage gaps** — `generated_test_cases_for_gaps`
+  turns each impacted-but-untested module into a traceable draft case, alongside
+  the existing route/endpoint drafts.
+- **Measures quality** — `services/quality_score.py` composes a 0–100 score from
+  real signals only (test pass rate, coverage gaps, change risk) as a weighted
+  mean over *available* components. A run that executed no tests cannot earn the
+  top band, and says so.
+- **Posts an AI review** — `services/pr_review.py` replaces the former one-line
+  comment with a structured, multi-section review assembled entirely from the
+  run's outputs (impact, selection, execution, quality, drafts created). It
+  degrades honestly when a section has no data.
+- **Updates dashboards** — the dashboard's latest-run card and activity feed read
+  pipeline runs; the per-run screen gains an **Analysis** tab rendering the impact
+  concerns, test selection, coverage gaps and the quality-score breakdown, backed
+  by a new `quality` field on the plan-detail API.
+
+New backend tests: `test_quality_score.py`, `test_pr_review.py`, expanded
+`test_repository_analyzer.py` and `test_qa_worker.py` (webhook parsing, source
+reading). No schema was changed to close these gaps — the pipeline tables added
+earlier already carried the columns.
+
+### Website scanner removed
+
+Removed at the user's request. Deleted the scanner page, API route, crawler
+service and its tests; stripped every import and navigation/shell reference;
+replaced the dashboard "latest scan" card and the activity feed's scan entries
+with pipeline-run data; and removed the coverage-trend chart and analytics. The
+`website_scans` table and its migration are **kept** — dropping them would destroy
+data irreversibly, and that is a decision to make explicitly, not a side effect of
+removing a feature.

@@ -8,11 +8,13 @@ import {
   ArrowLeft,
   Box,
   FileArchive,
+  Gauge,
   GitBranch,
   ListTree,
   ScrollText,
   ShieldCheck,
-  Terminal
+  Terminal,
+  TriangleAlert
 } from "lucide-react";
 import { useWorkspace } from "@/components/providers/workspace-provider";
 import { useQuery } from "@/hooks/use-query";
@@ -195,6 +197,10 @@ export default function PipelineDetailPage() {
                 <ListTree />
                 Timeline
               </TabsTrigger>
+              <TabsTrigger value="analysis">
+                <Gauge />
+                Analysis
+              </TabsTrigger>
               <TabsTrigger value="logs">
                 <Terminal />
                 Logs
@@ -226,6 +232,10 @@ export default function PipelineDetailPage() {
                   )}
                 </CardContent>
               </Card>
+            </TabsContent>
+
+            <TabsContent value="analysis" className="mt-4">
+              <AnalysisPanel plan={detail} />
             </TabsContent>
 
             <TabsContent value="logs" className="mt-4">
@@ -266,6 +276,186 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
         {value}
         {hint ? <span className="ml-1 text-2xs font-normal text-subtle-foreground">{hint}</span> : null}
       </p>
+    </div>
+  );
+}
+
+function qualityTone(band: string | null | undefined) {
+  if (band === "good") return "success" as const;
+  if (band === "fair") return "warning" as const;
+  return "danger" as const;
+}
+
+function riskTone(band: string | null | undefined) {
+  if (band === "high") return "danger" as const;
+  if (band === "medium") return "warning" as const;
+  if (band === "low") return "success" as const;
+  return "neutral" as const;
+}
+
+function confidenceTone(confidence: string) {
+  if (confidence === "high") return "success" as const;
+  if (confidence === "low") return "neutral" as const;
+  return "warning" as const;
+}
+
+/**
+ * What the autonomous engineer concluded about this change: how much it was
+ * de-risked (quality), what it touched (impact), and which tests it chose to run
+ * and where coverage is thin (selection). Everything shown is read straight from
+ * the plan — empty sections say so rather than inventing a conclusion.
+ */
+function AnalysisPanel({ plan }: { plan: ExecutionPlanDetail }) {
+  const impact = plan.impact ?? {};
+  const selection = plan.selection ?? {};
+  const quality = plan.quality;
+
+  const concerns = Object.entries(impact.concerns ?? {});
+  const gaps = selection.gaps ?? [];
+  const selected = selection.selected ?? [];
+  const components = quality?.components?.components ?? [];
+
+  const hasAnything =
+    quality || concerns.length > 0 || gaps.length > 0 || selected.length > 0 || Boolean(impact.summary);
+
+  if (!hasAnything) {
+    return (
+      <EmptyState
+        kind="empty"
+        icon={Gauge}
+        title="No analysis recorded"
+        description="This run did not reach the impact-analysis stage, so there is no change assessment, test selection or quality score to show."
+      />
+    );
+  }
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      {quality ? (
+        <Card className="lg:col-span-2">
+          <CardHeader action={<Badge tone={qualityTone(quality.band)} size="pill">{humanizeToken(quality.band)}</Badge>}>
+            <CardTitle>Quality score</CardTitle>
+            {quality.summary ? <CardDescription>{quality.summary}</CardDescription> : null}
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex items-baseline gap-1">
+              <span className="text-3xl font-semibold tabular">{quality.score}</span>
+              <span className="text-sm text-subtle-foreground">/ 100</span>
+            </div>
+            {components.length > 0 ? (
+              <div className="space-y-2.5">
+                {components.map((component) => (
+                  <div key={component.name}>
+                    <div className="mb-1 flex items-center justify-between text-xs">
+                      <span className="font-medium">{humanizeToken(component.name)}</span>
+                      <span className="tabular text-muted-foreground">{component.value}</span>
+                    </div>
+                    <Progress
+                      value={component.value}
+                      size="sm"
+                      tone={component.value >= 70 ? "success" : component.value >= 45 ? "warning" : "danger"}
+                      label={`${component.name} score`}
+                    />
+                    <p className="mt-1 text-2xs text-subtle-foreground">{component.detail}</p>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Change impact</CardTitle>
+          <CardDescription>{impact.summary || "No change set was analysed for this run."}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            {impact.risk_band ? (
+              <Badge tone={riskTone(impact.risk_band)} size="sm">
+                {humanizeToken(impact.risk_band)} risk
+                {impact.risk_score != null ? ` · ${impact.risk_score}` : ""}
+              </Badge>
+            ) : null}
+            {impact.counts?.changed != null ? (
+              <Badge tone="neutral" size="sm">{impact.counts.changed} changed</Badge>
+            ) : null}
+            {impact.counts?.impacted != null ? (
+              <Badge tone="neutral" size="sm">{impact.counts.impacted} impacted</Badge>
+            ) : null}
+          </div>
+          {concerns.length > 0 ? (
+            <div>
+              <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-subtle-foreground">
+                Concerns flagged
+              </p>
+              <ul className="space-y-1.5">
+                {concerns.slice(0, 6).map(([name, evidence]) => (
+                  <li key={name} className="text-xs">
+                    <span className="font-medium">{humanizeToken(name)}</span>
+                    {evidence?.length ? (
+                      <span className="text-subtle-foreground"> — {evidence[0]}</span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">No product concerns were flagged for this change.</p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Test selection</CardTitle>
+          <CardDescription>{selection.rationale || "No test selection was computed for this run."}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            {selection.strategy ? <Badge tone="info" size="sm">{humanizeToken(selection.strategy)}</Badge> : null}
+            {selection.counts?.selected != null ? (
+              <Badge tone="neutral" size="sm">
+                {selection.counts.selected}/{selection.counts.available ?? 0} selected
+              </Badge>
+            ) : null}
+            {selection.estimated_seconds_saved ? (
+              <Badge tone="success" size="sm">~{Math.round(selection.estimated_seconds_saved)}s saved</Badge>
+            ) : null}
+          </div>
+          {selected.length > 0 ? (
+            <ul className="space-y-1">
+              {selected.slice(0, 5).map((item) => (
+                <li key={item.path} className="flex items-center justify-between gap-2">
+                  <code className="min-w-0 flex-1 truncate font-mono text-2xs">{item.path}</code>
+                  <Badge tone={confidenceTone(item.confidence)} size="sm">{item.confidence}</Badge>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {gaps.length > 0 ? (
+            <div>
+              <p className="mb-1.5 flex items-center gap-1 text-2xs font-semibold uppercase tracking-wide text-warning">
+                <TriangleAlert className="size-3" aria-hidden />
+                Coverage gaps
+              </p>
+              <ul className="space-y-1">
+                {gaps.slice(0, 6).map((gap) => (
+                  <li key={gap.path} className="flex items-center justify-between gap-2">
+                    <code className="min-w-0 flex-1 truncate font-mono text-2xs">{gap.path}</code>
+                    <span className="shrink-0 text-2xs text-subtle-foreground">
+                      {humanizeToken(gap.kind)} · risk {gap.risk}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">Every impacted module has a test referencing it.</p>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }
