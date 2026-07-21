@@ -1,6 +1,38 @@
 import asyncio
 
-from app.services.openapi_importer import iter_operations, load_openapi_document, test_cases_for_operation as build_test_cases
+from app.services.openapi_importer import (
+    iter_operations,
+    load_openapi_document,
+    parse_openapi_document,
+    spec_url_candidates,
+    test_cases_for_operation as build_test_cases,
+)
+import pytest
+from app.services.openapi_importer import OpenAPIImportError
+
+
+def test_spec_url_candidates_appends_common_locations_on_the_same_host():
+    candidates = spec_url_candidates("https://api.example.com/chat")
+    assert candidates[0] == "https://api.example.com/chat"  # the given URL is tried first
+    assert "https://api.example.com/openapi.json" in candidates
+    assert "https://api.example.com/swagger.json" in candidates
+    # No duplicates, and everything stays on the same origin.
+    assert len(candidates) == len(set(candidates))
+    assert all(c.startswith("https://api.example.com") for c in candidates)
+
+
+def test_huggingface_space_page_url_adds_the_hf_space_app_origin():
+    # A Space page URL does not serve the app; the app is on <owner>-<name>.hf.space.
+    candidates = spec_url_candidates("https://huggingface.co/spaces/abhishek-elets/ai-seo-backend/openapi.json")
+    assert "https://abhishek-elets-ai-seo-backend.hf.space/openapi.json" in candidates
+    # A non-Space Hugging Face URL gets no rewrite.
+    assert all(".hf.space" not in c for c in spec_url_candidates("https://huggingface.co/models"))
+
+
+def test_parse_rejects_html_with_a_clear_message():
+    with pytest.raises(OpenAPIImportError) as exc:
+        parse_openapi_document("<html>\n<head>\n\t<title>x</title>\n</head></html>")
+    assert "HTML" in str(exc.value)
 
 
 def test_load_openapi_document_from_yaml_content():

@@ -1,63 +1,110 @@
 import json
+import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import yaml
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "options", "head"}
 
+# Where common frameworks expose their spec. Tried, in order, on the same host
+# when the URL the user gave is not itself a spec — so pasting an API endpoint
+# or the base URL still finds the document (FastAPI -> /openapi.json, etc.).
+SPEC_DISCOVERY_PATHS = ("/openapi.json", "/openapi.yaml", "/swagger.json", "/v3/api-docs", "/api-docs")
+
 
 class OpenAPIImportError(ValueError):
     pass
 
 
-async def load_openapi_document(url: str | None = None, content: str | None = None) -> dict[str, Any]:
-    if not url and not content:
-        raise OpenAPIImportError("Either url or content is required")
+def _huggingface_space_origin(parsed) -> str | None:
+    """
+    A Hugging Face Space page URL (huggingface.co/spaces/<owner>/<name>) does not
+    serve the app — the running app lives at <owner>-<name>.hf.space. Rewrite to
+    that origin so a Space's spec is discoverable from its page URL.
+    """
+    if parsed.netloc.lower() not in ("huggingface.co", "www.huggingface.co"):
+        return None
+    parts = [segment for segment in parsed.path.split("/") if segment]
+    if len(parts) >= 3 and parts[0] == "spaces":
+        subdomain = re.sub(r"[^a-z0-9-]+", "-", f"{parts[1]}-{parts[2]}".lower()).strip("-")
+        if subdomain:
+            return f"https://{subdomain}.hf.space"
+    return None
 
-    raw = content
-    if url:
-        # Network failures are translated to OpenAPIImportError so the route
-        # returns a clean 422 (with CORS headers) rather than an unhandled 500,
-        # which the browser reports only as "cannot reach the API".
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                raw = response.text
-        except httpx.HTTPStatusError as exc:
-            raise OpenAPIImportError(
-                f"The URL returned HTTP {exc.response.status_code}. Point it directly at a raw "
-                "OpenAPI/Swagger JSON or YAML document."
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise OpenAPIImportError(
-                f"Could not fetch the URL ({exc.__class__.__name__}). Check that it is reachable."
-            ) from exc
 
-    assert raw is not None
+def spec_url_candidates(url: str) -> list[str]:
+    """The given URL first, then common spec locations on the origins it implies."""
+    candidates = [url]
+    parsed = urlparse(url)
+
+    origins: list[str] = []
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        origins.append(f"{parsed.scheme}://{parsed.netloc}")
+    # Platform rewrites: hosts that serve the app somewhere other than the URL.
+    space_origin = _huggingface_space_origin(parsed)
+    if space_origin:
+        origins.append(space_origin)
+
+    for origin in origins:
+        for path in SPEC_DISCOVERY_PATHS:
+            candidate = f"{origin}{path}"
+            if candidate not in candidates:
+                candidates.append(candidate)
+    return candidates
+
+
+async def _fetch(url: str) -> str:
+    """Fetch a URL, translating any network/HTTP failure into OpenAPIImportError."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
+            response = await client.get(url, headers={"accept": "application/json, application/yaml, text/yaml, */*"})
+            response.raise_for_status()
+            return response.text
+    except httpx.HTTPStatusError as exc:
+        raise OpenAPIImportError(f"HTTP {exc.response.status_code}") from exc
+    except httpx.HTTPError as exc:
+        raise OpenAPIImportError(exc.__class__.__name__) from exc
+
+
+def parse_openapi_document(raw: str) -> dict[str, Any]:
+    """Parse and shallow-validate a raw spec. Malformed input raises cleanly."""
     looks_like_html = raw.lstrip()[:1] == "<"
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        # A malformed YAML/JSON document (e.g. an HTML error page) raises a
-        # YAMLError here; without this catch it would escape as a 500.
+        # A malformed YAML/JSON document (e.g. an HTML page) raises a YAMLError
+        # here; without this catch it would escape as an unhandled 500.
         try:
             parsed = yaml.safe_load(raw)
         except yaml.YAMLError as exc:
-            hint = (
-                " It looks like an HTML page, not a spec — make sure the URL points to the raw document."
-                if looks_like_html
-                else ""
-            )
-            raise OpenAPIImportError(f"The document is not valid JSON or YAML.{hint}") from exc
+            hint = " (it looks like an HTML page)" if looks_like_html else ""
+            raise OpenAPIImportError(f"not valid JSON or YAML{hint}") from exc
 
     if not isinstance(parsed, dict):
-        hint = " It looks like an HTML page rather than an OpenAPI document." if looks_like_html else ""
-        raise OpenAPIImportError(f"The OpenAPI document must be an object.{hint}")
+        raise OpenAPIImportError("not an object" + (" (it looks like an HTML page)" if looks_like_html else ""))
     if "paths" not in parsed or not isinstance(parsed["paths"], dict):
-        raise OpenAPIImportError("The OpenAPI document must contain a 'paths' object.")
+        raise OpenAPIImportError("no 'paths' object")
     return parsed
+
+
+async def load_openapi_document(url: str | None = None, content: str | None = None) -> dict[str, Any]:
+    if url:
+        attempts: list[str] = []
+        for candidate in spec_url_candidates(url):
+            try:
+                return parse_openapi_document(await _fetch(candidate))
+            except OpenAPIImportError as exc:
+                attempts.append(f"{candidate} — {exc}")
+        raise OpenAPIImportError(
+            "Could not find an OpenAPI/Swagger document. Point the URL at the raw spec "
+            "(for a FastAPI app that is /openapi.json), not an API endpoint or the docs page. "
+            "Tried: " + "; ".join(attempts)
+        )
+    if content is not None and content.strip():
+        return parse_openapi_document(content)
+    raise OpenAPIImportError("Either url or content is required")
 
 
 def iter_operations(document: dict[str, Any]) -> list[dict[str, Any]]:
