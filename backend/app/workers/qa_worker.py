@@ -42,6 +42,7 @@ from app.services.repository_analyzer import (
 )
 from app.services.sandbox import SandboxLimits, SandboxSpec, SandboxUnavailable, select_runtime
 from app.services.test_selection import select_tests
+from app.services.webhook_manager import delivery_matches_triggers
 from app.services.webhook_queue import dequeue_webhook_delivery
 
 # Source files read into the dependency graph. Bounded so a large monorepo
@@ -471,6 +472,18 @@ async def process_delivery(delivery_id: UUID) -> None:
             return
         repository = (await session.execute(select(Repository).where(Repository.id == delivery.repository_id))).scalar_one()
         integration = (await session.execute(select(Integration).where(Integration.id == delivery.integration_id))).scalar_one()
+
+        # Honour the repository's configured triggers. A delivery for an event the
+        # user did not opt into (e.g. a plain push when only merges should run) is
+        # acknowledged and skipped rather than turned into a pipeline run.
+        triggers = (repository.webhook or {}).get("triggers") if isinstance(repository.webhook, dict) else None
+        if not delivery_matches_triggers(triggers or [], delivery.event_type, delivery.payload if isinstance(delivery.payload, dict) else {}):
+            delivery.status = "completed"
+            delivery.result = {"skipped": True, "reason": "Event does not match the repository's pipeline triggers"}
+            delivery.processed_at = datetime.now(timezone.utc)
+            await session.commit()
+            return
+
         branch = delivery_branch(delivery, repository)
         checkout = Path(tempfile.mkdtemp(prefix="qautoai-"))
 

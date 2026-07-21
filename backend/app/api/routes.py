@@ -82,6 +82,7 @@ from app.models.schemas import (
     RepositoryRead,
     RepositoryWebhookRead,
     WebhookRedeliverRequest,
+    WebhookSyncRequest,
     SandboxSessionRead,
     ScreenshotRead,
     SignupRequest,
@@ -682,17 +683,23 @@ async def get_repository_webhook(
 async def sync_repository_webhook(
     project_id: UUID,
     repository_id: UUID,
+    payload: WebhookSyncRequest | None = None,
     principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
     session: AsyncSession = Depends(get_session),
 ) -> RepositoryWebhookRead:
-    """Re-provision the webhook — create it if missing, or fix a drifted URL/events."""
+    """
+    Re-provision the webhook — create it if missing, or fix a drifted URL/events.
+
+    An optional `events` list chooses which triggers fire the pipeline (push
+    and/or pull_request); omitting it preserves the current subscription.
+    """
     await ensure_project(session, project_id, principal.organization_id)
     repository = await ensure_repository(session, project_id, repository_id)
     try:
         token = await _repository_github_token(session, principal.organization_id)
     except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    await webhook_manager.ensure_webhook(session, repository, token)
+    await webhook_manager.ensure_webhook(session, repository, token, payload.triggers if payload else None)
     status_result = await webhook_manager.webhook_status(repository, token)
     return RepositoryWebhookRead(**status_result.to_dict())
 

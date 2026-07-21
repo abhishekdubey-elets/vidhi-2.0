@@ -22,19 +22,33 @@ from app.db.models import Repository
 from app.services import github_oauth
 from app.services.github_oauth import GitHubOAuthError, repository_full_name
 
-# The GitHub events a pipeline can trigger on. "pull_request" covers opened,
-# synchronized and merged (a merge is a pull_request "closed" with merged=true),
-# so it is the single event behind both "every pull request" and "every merge".
+# Pipeline triggers, in the user's vocabulary. A "merge" is a pull_request that
+# closed with merged=true, so it shares the pull_request subscription with
+# "pull_request" but is distinguished by the worker's delivery filter.
+ALLOWED_TRIGGERS = ("push", "pull_request", "merge")
+DEFAULT_TRIGGERS = ["push", "pull_request"]
+
+# The GitHub webhook events needed to observe a set of triggers.
 ALLOWED_EVENTS = ("push", "pull_request")
 DEFAULT_EVENTS = ["push", "pull_request"]
 
 
-def normalise_events(events: list[str] | None) -> list[str]:
-    """Keep only supported events, de-duplicated and ordered; never empty."""
-    if not events:
-        return list(DEFAULT_EVENTS)
-    chosen = [event for event in ALLOWED_EVENTS if event in set(events)]
-    return chosen or list(DEFAULT_EVENTS)
+def normalise_triggers(triggers: list[str] | None) -> list[str]:
+    """Keep only supported triggers, de-duplicated and ordered; never empty."""
+    if not triggers:
+        return list(DEFAULT_TRIGGERS)
+    chosen = [trigger for trigger in ALLOWED_TRIGGERS if trigger in set(triggers)]
+    return chosen or list(DEFAULT_TRIGGERS)
+
+
+def events_for_triggers(triggers: list[str]) -> list[str]:
+    """Map triggers onto the webhook events GitHub must send to observe them."""
+    events: list[str] = []
+    if "push" in triggers:
+        events.append("push")
+    if "pull_request" in triggers or "merge" in triggers:
+        events.append("pull_request")
+    return events or list(DEFAULT_EVENTS)
 
 
 @dataclass
@@ -45,6 +59,7 @@ class WebhookStatus:
     hook_id: int | None
     active: bool
     events: list[str] = field(default_factory=list)
+    triggers: list[str] = field(default_factory=list)
     secret_configured: bool = False  # the server has a signing secret set
     # healthy | unreachable | invalid_secret | no_deliveries | not_configured | error
     status: str = "not_configured"
@@ -78,12 +93,13 @@ def _github_secret() -> str | None:
 
 
 def _store(repository: Repository, *, hook_id: int | None, url: str | None, events: list[str],
-           active: bool, secret_set: bool, last_error: str | None) -> None:
+           triggers: list[str], active: bool, secret_set: bool, last_error: str | None) -> None:
     repository.webhook = {
         "provider": repository.provider,
         "hook_id": hook_id,
         "url": url,
         "events": events,
+        "triggers": triggers,
         "active": active,
         "secret_set": secret_set,
         "synced_at": _now_iso(),
@@ -91,20 +107,29 @@ def _store(repository: Repository, *, hook_id: int | None, url: str | None, even
     }
 
 
-async def ensure_webhook(session, repository: Repository, access_token: str) -> dict:
+async def ensure_webhook(
+    session, repository: Repository, access_token: str, desired_triggers: list[str] | None = None
+) -> dict:
     """
     Make the repository's managed webhook match what it should be.
 
     Detects an existing hook pointing at our callback URL, creates it if missing,
-    and updates it when the URL or events drift. Best-effort: a failure (missing
-    scope, no callback URL configured, provider unreachable) is recorded on the
-    repository rather than raised, so connecting a repository never fails just
-    because webhook provisioning did.
+    and updates it when the URL or events drift. `desired_triggers` chooses which
+    pipeline triggers fire (push, pull_request and/or merge); it defaults to the
+    repository's current choice, or push+pull_request for a new hook.
+
+    Best-effort: a failure (missing scope, no callback URL configured, provider
+    unreachable) is recorded on the repository rather than raised, so connecting a
+    repository never fails just because webhook provisioning did.
     """
     provider = repository.provider
     url = callback_url(provider)
+    # Fall back to whatever the repository already chose, so a plain re-sync
+    # preserves the user's trigger choice rather than resetting it.
+    triggers = normalise_triggers(desired_triggers or (repository.webhook or {}).get("triggers"))
+    events = events_for_triggers(triggers)
     if not url:
-        _store(repository, hook_id=None, url=None, events=DEFAULT_EVENTS, active=False,
+        _store(repository, hook_id=None, url=None, events=events, triggers=triggers, active=False,
                secret_set=False, last_error="No webhook callback URL is configured on the server")
         await session.commit()
         return repository.webhook
@@ -120,25 +145,51 @@ async def ensure_webhook(session, repository: Repository, access_token: str) -> 
         hooks = await github_oauth.list_repository_hooks(access_token, full_name)
         existing = next((h for h in hooks if isinstance(h.get("config"), dict) and h["config"].get("url") == url), None)
         if existing is None:
-            hook = await github_oauth.create_repository_hook(access_token, full_name, url, secret, DEFAULT_EVENTS)
+            hook = await github_oauth.create_repository_hook(access_token, full_name, url, secret, events)
         else:
-            drift = set(existing.get("events") or []) != set(DEFAULT_EVENTS) or not existing.get("active", True)
+            drift = set(existing.get("events") or []) != set(events) or not existing.get("active", True)
             # Always re-assert the secret on create; only PATCH an existing hook
-            # when something the provider can tell us about actually drifted.
+            # when the events, URL or active state actually drifted.
             hook = (
                 await github_oauth.update_repository_hook(
-                    access_token, full_name, int(existing["id"]), url, secret, DEFAULT_EVENTS
+                    access_token, full_name, int(existing["id"]), url, secret, events
                 )
                 if drift
                 else existing
             )
-        _store(repository, hook_id=int(hook["id"]), url=url, events=list(hook.get("events") or DEFAULT_EVENTS),
-               active=bool(hook.get("active", True)), secret_set=bool(secret), last_error=None)
+        _store(repository, hook_id=int(hook["id"]), url=url, events=list(hook.get("events") or events),
+               triggers=triggers, active=bool(hook.get("active", True)), secret_set=bool(secret), last_error=None)
     except GitHubOAuthError as exc:
-        _store(repository, hook_id=repository.webhook.get("hook_id"), url=url, events=DEFAULT_EVENTS,
-               active=False, secret_set=bool(secret), last_error=str(exc))
+        _store(repository, hook_id=repository.webhook.get("hook_id"), url=url, events=events,
+               triggers=triggers, active=False, secret_set=bool(secret), last_error=str(exc))
     await session.commit()
     return repository.webhook
+
+
+def delivery_matches_triggers(triggers: list[str], event_type: str, payload: dict) -> bool:
+    """
+    Whether a received delivery should start the pipeline, given the repo's triggers.
+
+    A merge is a pull_request that closed with merged=true — so "merge" without
+    "pull_request" runs only on merges, while "pull_request" runs on every PR
+    update. Anything not matched is acknowledged and skipped, not processed.
+    """
+    triggers = normalise_triggers(triggers)
+    event = (event_type or "").lower()
+    if "push" in event:
+        return "push" in triggers
+    if "pull_request" in event or "merge_request" in event:
+        if "pull_request" in triggers:
+            return True
+        if "merge" in triggers:
+            pr = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+            attrs = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
+            action = str(payload.get("action") or attrs.get("action") or "").lower()
+            merged = bool(pr.get("merged")) or attrs.get("state") == "merged" or action == "merge"
+            return (action in {"closed", "merge"} and merged) or attrs.get("state") == "merged"
+        return False
+    # Non push/PR events (releases, tags, pings) are not gated by these triggers.
+    return True
 
 
 async def delete_webhook(repository: Repository, access_token: str) -> None:
@@ -202,7 +253,8 @@ async def webhook_status(repository: Repository, access_token: str) -> WebhookSt
 
     result = WebhookStatus(
         provider=provider, configured=False, callback_url=url, hook_id=None, active=False,
-        events=[], secret_configured=secret_set,
+        events=[], triggers=normalise_triggers((repository.webhook or {}).get("triggers")),
+        secret_configured=secret_set,
     )
     if not url:
         result.status = "not_configured"

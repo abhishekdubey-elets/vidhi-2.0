@@ -190,3 +190,62 @@ def test_status_is_resilient_to_provider_errors(configured, monkeypatch):
     result = asyncio.run(webhook_manager.webhook_status(_repo(), "tok"))
     assert result.status == "error"
     assert "rate limited" in result.message
+
+
+# -- triggers --------------------------------------------------------------
+
+def test_events_for_triggers_maps_merge_to_pull_request():
+    assert webhook_manager.events_for_triggers(["push"]) == ["push"]
+    assert webhook_manager.events_for_triggers(["merge"]) == ["pull_request"]
+    assert set(webhook_manager.events_for_triggers(["push", "pull_request"])) == {"push", "pull_request"}
+
+
+def test_normalise_triggers_drops_unknown_and_never_empties():
+    assert webhook_manager.normalise_triggers(["push", "nonsense"]) == ["push"]
+    assert webhook_manager.normalise_triggers([]) == ["push", "pull_request"]
+
+
+def test_push_only_triggers_ignore_pull_requests():
+    match = webhook_manager.delivery_matches_triggers
+    assert match(["push"], "push", {}) is True
+    assert match(["push"], "pull_request", {"action": "opened"}) is False
+
+
+def test_pull_request_trigger_runs_on_every_pr_but_merge_trigger_only_on_merge():
+    match = webhook_manager.delivery_matches_triggers
+    opened = {"action": "opened", "pull_request": {"merged": False}}
+    merged = {"action": "closed", "pull_request": {"merged": True}}
+    closed_unmerged = {"action": "closed", "pull_request": {"merged": False}}
+
+    # "pull_request" fires on any PR activity, including a merge.
+    assert match(["pull_request"], "pull_request", opened) is True
+    assert match(["pull_request"], "pull_request", merged) is True
+
+    # "merge" fires only when the PR actually merged.
+    assert match(["merge"], "pull_request", opened) is False
+    assert match(["merge"], "pull_request", merged) is True
+    assert match(["merge"], "pull_request", closed_unmerged) is False
+
+
+def test_gitlab_merge_request_merged_matches_merge_trigger():
+    match = webhook_manager.delivery_matches_triggers
+    merged = {"object_attributes": {"action": "merge", "state": "merged"}}
+    assert match(["merge"], "merge_request", merged) is True
+
+
+def test_ensure_respects_chosen_triggers(configured, monkeypatch):
+    created = {}
+
+    async def list_hooks(token, full):
+        return []
+
+    async def create_hook(token, full, url, secret, events):
+        created["events"] = events
+        return {"id": 5, "active": True, "events": events, "config": {"url": url}}
+
+    _patch_github(monkeypatch, list_repository_hooks=list_hooks, create_repository_hook=create_hook)
+    repo = _repo()
+    # Choosing only "push" must subscribe the hook to push alone.
+    asyncio.run(webhook_manager.ensure_webhook(FakeSession(), repo, "tok", ["push"]))
+    assert created["events"] == ["push"]
+    assert repo.webhook["triggers"] == ["push"]

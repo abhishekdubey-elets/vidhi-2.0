@@ -336,6 +336,7 @@ class RepositoryWebhookRead(BaseModel):
     hook_id: int | None = None
     active: bool = False
     events: list[str] = Field(default_factory=list)
+    triggers: list[str] = Field(default_factory=list)
     secret_configured: bool = False
     # healthy | unreachable | invalid_secret | no_deliveries | not_configured | error
     status: str
@@ -348,6 +349,12 @@ class RepositoryWebhookRead(BaseModel):
 
 class WebhookRedeliverRequest(BaseModel):
     delivery_id: int | None = None
+
+
+class WebhookSyncRequest(BaseModel):
+    """Which repository events should trigger the pipeline: push, pull_request, merge."""
+
+    triggers: list[str] | None = None
 
 
 class GitHubBranchRead(BaseModel):

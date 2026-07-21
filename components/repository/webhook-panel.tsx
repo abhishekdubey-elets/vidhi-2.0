@@ -4,6 +4,9 @@ import * as React from "react";
 import {
   CheckCircle2,
   Copy,
+  GitCommitHorizontal,
+  GitMerge,
+  GitPullRequest,
   RotateCw,
   Send,
   ShieldAlert,
@@ -11,6 +14,7 @@ import {
   TriangleAlert,
   Webhook
 } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { useMutation, useQuery } from "@/hooks/use-query";
 import {
   getRepositoryWebhook,
@@ -38,6 +42,19 @@ const STATUS_META: Record<
   not_configured: { label: "Not configured", tone: "neutral", Icon: TriangleAlert },
   error: { label: "Error", tone: "danger", Icon: TriangleAlert }
 };
+
+/** The pipeline triggers a user can opt into, in display order. */
+const TRIGGER_OPTIONS: { value: string; label: string; hint: string; Icon: LucideIcon }[] = [
+  { value: "push", label: "Every push", hint: "Run on every commit pushed to a branch", Icon: GitCommitHorizontal },
+  { value: "pull_request", label: "Every pull request", hint: "Run when a PR is opened or updated", Icon: GitPullRequest },
+  { value: "merge", label: "Every merge", hint: "Run only when a pull request is merged", Icon: GitMerge }
+];
+
+function sameTriggers(a: string[], b: string[]) {
+  const left = [...a].sort().join(",");
+  const right = [...b].sort().join(",");
+  return left === right;
+}
 
 /**
  * Automatically managed webhook for a repository.
@@ -70,6 +87,36 @@ export function WebhookPanel({
   const data = webhook.data;
   const meta = data ? STATUS_META[data.status] ?? STATUS_META.error : STATUS_META.not_configured;
   const configured = Boolean(data?.configured);
+
+  // Local trigger selection, seeded from the server and saved on demand.
+  const serverTriggers = React.useMemo(() => data?.triggers ?? [], [data?.triggers]);
+  const [triggers, setTriggers] = React.useState<string[]>([]);
+  React.useEffect(() => {
+    setTriggers(serverTriggers);
+  }, [serverTriggers]);
+
+  const triggersDirty = data ? !sameTriggers(triggers, serverTriggers) : false;
+  const saveTriggers = useMutation(() => syncRepositoryWebhook(projectId, repositoryId, triggers));
+
+  function toggleTrigger(value: string) {
+    setTriggers((current) =>
+      current.includes(value) ? current.filter((item) => item !== value) : [...current, value]
+    );
+  }
+
+  async function onSaveTriggers() {
+    if (triggers.length === 0) {
+      toast.error("Pick at least one trigger", "The pipeline needs at least one event to run on.");
+      return;
+    }
+    const result = await saveTriggers.mutate();
+    if (result) {
+      webhook.refetch();
+      toast.success("Triggers updated", "The webhook now runs the pipeline on the selected events.");
+    } else {
+      toast.error("Update failed", "The trigger change could not be applied.");
+    }
+  }
 
   async function onSync() {
     const result = await sync.mutate();
@@ -161,6 +208,59 @@ export function WebhookPanel({
               ) : null}
             </div>
             {data?.message ? <p className="text-xs leading-5 text-muted-foreground">{data.message}</p> : null}
+
+            {/* Pipeline triggers */}
+            <Detail label="Run the pipeline on">
+              <div className="flex flex-col gap-1.5">
+                {TRIGGER_OPTIONS.map((option) => {
+                  const active = triggers.includes(option.value);
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="switch"
+                      aria-checked={active}
+                      onClick={() => toggleTrigger(option.value)}
+                      className={`flex items-center gap-2.5 rounded-md border px-3 py-2 text-left transition ${
+                        active
+                          ? "border-primary/40 bg-primary/[0.07]"
+                          : "border-border bg-surface-2 hover:bg-surface-3"
+                      }`}
+                    >
+                      <option.Icon
+                        className={`size-4 shrink-0 ${active ? "text-primary" : "text-subtle-foreground"}`}
+                        aria-hidden
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-medium">{option.label}</span>
+                        <span className="block text-2xs text-subtle-foreground">{option.hint}</span>
+                      </span>
+                      <span
+                        className={`grid size-4 shrink-0 place-items-center rounded-full border ${
+                          active ? "border-primary bg-primary text-primary-foreground" : "border-border-strong"
+                        }`}
+                      >
+                        {active ? <CheckCircle2 className="size-3" aria-hidden /> : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {triggersDirty ? (
+                <div className="mt-2 flex items-center gap-2">
+                  <Button size="sm" onClick={onSaveTriggers} loading={saveTriggers.isPending} loadingText="Saving…">
+                    Save triggers
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setTriggers(serverTriggers)}
+                    className="text-2xs text-muted-foreground transition hover:text-foreground"
+                  >
+                    Reset
+                  </button>
+                </div>
+              ) : null}
+            </Detail>
 
             {/* Callback URL */}
             <Detail label="Callback URL">

@@ -321,6 +321,8 @@ export type RepositoryWebhook = {
   hook_id: number | null;
   active: boolean;
   events: string[];
+  /** User-chosen pipeline triggers: push, pull_request, merge. */
+  triggers: string[];
   secret_configured: boolean;
   status: WebhookStatusKind;
   message: string;

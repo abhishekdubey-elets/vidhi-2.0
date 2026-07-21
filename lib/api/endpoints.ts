@@ -177,10 +177,13 @@ export const runRepositoryAnalysis = (
 export const getRepositoryWebhook = (projectId: UUID, repositoryId: UUID) =>
   request<RepositoryWebhook>(`/projects/${projectId}/repositories/${repositoryId}/webhook`);
 
-/** Re-provision the webhook — create if missing, fix a drifted URL/events. */
-export const syncRepositoryWebhook = (projectId: UUID, repositoryId: UUID) =>
+/** Re-provision the webhook — create if missing, or change which triggers fire
+ *  the pipeline (push, pull_request, merge). Omit `triggers` to keep the current
+ *  choice while fixing a drifted URL/events. */
+export const syncRepositoryWebhook = (projectId: UUID, repositoryId: UUID, triggers?: string[]) =>
   request<RepositoryWebhook>(`/projects/${projectId}/repositories/${repositoryId}/webhook/sync`, {
-    method: "POST"
+    method: "POST",
+    body: { triggers: triggers ?? null }
   });
 
 /** Ask the provider to send a test ping to the webhook. */
