@@ -61,8 +61,18 @@ export const DropdownItem = React.forwardRef<
       )}
       {...props}
     >
-      {children}
-      {shortcut ? <span className="ml-auto pl-4">{shortcut}</span> : null}
+      {/* When `asChild` is set, Radix's Slot requires a *single* element child.
+          Rendering `{children}{null}` here produced two children (the second
+          being the falsy shortcut), which Slot rejects. So emit exactly the
+          child unless there is a real shortcut to append. */}
+      {shortcut ? (
+        <>
+          {children}
+          <span className="ml-auto pl-4">{shortcut}</span>
+        </>
+      ) : (
+        children
+      )}
     </DropdownPrimitive.Item>
   );
 });

@@ -32,6 +32,7 @@ import type {
   PullRequest,
   ReleaseReport,
   ReleaseReportCreate,
+  DiagnosticsReport,
   QueueMetrics,
   Repository,
   RepositoryAnalysisRequest,
@@ -211,6 +212,7 @@ export const listPullRequests = (projectId: UUID, repositoryId?: UUID) =>
 
 export const getSystemWorkers = () => request<WorkersSummary>("/system/workers");
 export const getSystemQueue = () => request<QueueMetrics>("/system/queue");
+export const getSystemDiagnostics = () => request<DiagnosticsReport>("/system/diagnostics");
 
 /* -- Integrations --------------------------------------------------------- */
 
@@ -276,7 +278,8 @@ export const keys = {
   githubRepositories: () => "integrations/github/repositories",
   gitlabRepositories: () => "integrations/gitlab/repositories",
   systemWorkers: () => "system/workers",
-  systemQueue: () => "system/queue"
+  systemQueue: () => "system/queue",
+  systemDiagnostics: () => "system/diagnostics"
 } as const;
 
 /* -- Execution pipeline ---------------------------------------------------- */

@@ -394,6 +394,20 @@ class QueueMetricsRead(BaseModel):
     by_status: dict
 
 
+class DiagnosticCheckRead(BaseModel):
+    key: str
+    label: str
+    status: str  # ok | warn | error | unknown
+    detail: str
+    value: str | None = None
+
+
+class DiagnosticsReportRead(BaseModel):
+    status: str
+    checks: list[DiagnosticCheckRead]
+    last_activity: dict
+
+
 class GitHubBranchRead(BaseModel):
     name: str
     protected: bool

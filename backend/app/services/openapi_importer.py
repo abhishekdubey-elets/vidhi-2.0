@@ -17,21 +17,46 @@ async def load_openapi_document(url: str | None = None, content: str | None = No
 
     raw = content
     if url:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            raw = response.text
+        # Network failures are translated to OpenAPIImportError so the route
+        # returns a clean 422 (with CORS headers) rather than an unhandled 500,
+        # which the browser reports only as "cannot reach the API".
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                raw = response.text
+        except httpx.HTTPStatusError as exc:
+            raise OpenAPIImportError(
+                f"The URL returned HTTP {exc.response.status_code}. Point it directly at a raw "
+                "OpenAPI/Swagger JSON or YAML document."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise OpenAPIImportError(
+                f"Could not fetch the URL ({exc.__class__.__name__}). Check that it is reachable."
+            ) from exc
 
     assert raw is not None
+    looks_like_html = raw.lstrip()[:1] == "<"
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        parsed = yaml.safe_load(raw)
+        # A malformed YAML/JSON document (e.g. an HTML error page) raises a
+        # YAMLError here; without this catch it would escape as a 500.
+        try:
+            parsed = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            hint = (
+                " It looks like an HTML page, not a spec — make sure the URL points to the raw document."
+                if looks_like_html
+                else ""
+            )
+            raise OpenAPIImportError(f"The document is not valid JSON or YAML.{hint}") from exc
 
     if not isinstance(parsed, dict):
-        raise OpenAPIImportError("OpenAPI document must be an object")
+        hint = " It looks like an HTML page rather than an OpenAPI document." if looks_like_html else ""
+        raise OpenAPIImportError(f"The OpenAPI document must be an object.{hint}")
     if "paths" not in parsed or not isinstance(parsed["paths"], dict):
-        raise OpenAPIImportError("OpenAPI document must contain a paths object")
+        raise OpenAPIImportError("The OpenAPI document must contain a 'paths' object.")
     return parsed
 
 

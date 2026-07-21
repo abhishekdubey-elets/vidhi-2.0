@@ -863,10 +863,10 @@ def _docker_available() -> bool | None:
         available = False
     else:
         try:
-            # Docker Desktop's daemon can be slow to answer when cold, so allow
-            # generous headroom; this only runs at most every 30s.
+            # `docker info` rather than `docker version`: the latter can hang on
+            # some Docker Desktop builds. Generous timeout; runs at most every 30s.
             result = __import__("subprocess").run(
-                ["docker", "version", "--format", "{{.Server.Version}}"],
+                ["docker", "info", "--format", "{{.ServerVersion}}"],
                 capture_output=True, timeout=12,
             )
             available = result.returncode == 0

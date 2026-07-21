@@ -212,6 +212,14 @@ heartbeat every few seconds, so the **System → Workers** screen shows live sta
 straight from `webhook_deliveries`: queued, running, completed, failed, retried
 and dead-letters. Read APIs: `GET /api/v1/system/workers`, `GET /api/v1/system/queue`.
 
+The **System → Diagnostics** screen aggregates one real probe per subsystem the
+pipeline depends on — database, Redis, Docker, the Playwright sandbox image, the
+sandbox policy, GitHub, the webhook, workers, the queue and OpenAI — plus when
+the last push, pull request and execution happened. Each row is green only when
+its probe passed; if isolated runs cannot execute (e.g. Docker unreachable from
+the worker), the page says so instead of implying health. API:
+`GET /api/v1/system/diagnostics`.
+
 ## Continuous QA Worker
 
 Run the `worker` service alongside the API and Redis. Signed GitHub App and GitLab webhook deliveries are persisted before being queued. The worker clones the affected branch into an ephemeral directory, persists a source analysis and deduplicated draft cases, runs a repository's Playwright tests when its lockfile and suite are available, and posts an actual PR or merge-request summary. The worker installs repository dependencies and Chromium on demand, so production deployments should provide enough network egress, disk, memory, and an isolated execution environment for untrusted repository code.

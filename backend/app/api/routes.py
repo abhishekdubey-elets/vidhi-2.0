@@ -81,6 +81,7 @@ from app.models.schemas import (
     RepositoryCreate,
     RepositoryRead,
     RepositoryWebhookRead,
+    DiagnosticsReportRead,
     QueueMetricsRead,
     WebhookRedeliverRequest,
     WebhookSyncRequest,
@@ -113,7 +114,7 @@ from app.services.github_oauth import (
     parse_oauth_state,
     repository_full_name,
 )
-from app.services import webhook_manager, worker_registry
+from app.services import diagnostics, webhook_manager, worker_registry
 from app.services.execution_timeline import build_timeline, summarise_timeline
 from app.services.github_app import (
     GITHUB_APP_INSTALL_COOKIE,
@@ -169,6 +170,15 @@ async def system_queue(
 ) -> QueueMetricsRead:
     """Queue depth and outcomes for this organization's webhook deliveries."""
     return QueueMetricsRead(**await worker_registry.queue_metrics(session, principal.organization_id))
+
+
+@router.get("/system/diagnostics", response_model=DiagnosticsReportRead)
+async def system_diagnostics(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> DiagnosticsReportRead:
+    """One health report across every subsystem the pipeline depends on."""
+    return DiagnosticsReportRead(**await diagnostics.run_diagnostics(session, principal.organization_id))
 
 
 def normalize_email(email: str) -> str:

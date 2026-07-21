@@ -50,6 +50,26 @@ export type QueueMetrics = {
   by_status: Record<string, number>;
 };
 
+export type DiagnosticStatus = "ok" | "warn" | "error" | "unknown";
+
+export type DiagnosticCheck = {
+  key: string;
+  label: string;
+  status: DiagnosticStatus;
+  detail: string;
+  value: string | null;
+};
+
+export type DiagnosticsReport = {
+  status: DiagnosticStatus;
+  checks: DiagnosticCheck[];
+  last_activity: {
+    last_push: ISODateTime | null;
+    last_pull_request: ISODateTime | null;
+    last_execution: ISODateTime | null;
+  };
+};
+
 /* -- Identity ------------------------------------------------------------- */
 
 export type User = {

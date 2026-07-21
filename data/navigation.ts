@@ -11,6 +11,7 @@ import {
   Plug,
   Settings,
   Sparkles,
+  Stethoscope,
   Workflow
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -152,6 +153,13 @@ export const navSections: NavSection[] = [
         icon: Cpu,
         description: "Worker health, queue depth and job throughput",
         keywords: ["worker", "queue", "jobs", "heartbeat", "supervisor", "infrastructure", "health", "dead letter"]
+      },
+      {
+        label: "Diagnostics",
+        href: "/diagnostics",
+        icon: Stethoscope,
+        description: "End-to-end health of every subsystem the pipeline depends on",
+        keywords: ["diagnostics", "health", "status", "docker", "redis", "sandbox", "github app", "database", "openai"]
       }
     ]
   },
