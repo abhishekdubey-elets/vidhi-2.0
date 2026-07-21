@@ -426,7 +426,10 @@ async def execute_playwright(
 
 def _plan_trigger(delivery: WebhookDelivery) -> str:
     """Map a provider event onto the trigger vocabulary stored on the plan."""
-    event = str(getattr(delivery, "event", "") or "").lower()
+    # The delivery stores the event under `event_type`; fall back to `event` in
+    # case a caller sets that instead. Reading a missing attribute previously
+    # made every plan's trigger default to "webhook".
+    event = str(getattr(delivery, "event_type", "") or getattr(delivery, "event", "") or "").lower()
     if "pull_request" in event or "merge_request" in event:
         return "pull_request"
     if "push" in event:
