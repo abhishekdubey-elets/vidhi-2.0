@@ -10,6 +10,46 @@
 export type UUID = string;
 export type ISODateTime = string;
 
+/* -- System: workers & queue --------------------------------------------- */
+
+export type Worker = {
+  worker_id: string;
+  hostname: string | null;
+  pid: number | null;
+  status: string;
+  /** alive | stale | stopped */
+  liveness: "alive" | "stale" | "stopped";
+  concurrency: number;
+  jobs_processed: number;
+  current_task: string | null;
+  cpu_percent: number | null;
+  memory_mb: number | null;
+  docker_available: boolean | null;
+  detail: string | null;
+  started_at: ISODateTime | null;
+  last_heartbeat_at: ISODateTime | null;
+  heartbeat_age_seconds: number | null;
+};
+
+export type WorkersSummary = {
+  total: number;
+  alive: number;
+  stale: number;
+  stopped: number;
+  workers: Worker[];
+};
+
+export type QueueMetrics = {
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
+  retried: number;
+  dead_letters: number;
+  total: number;
+  by_status: Record<string, number>;
+};
+
 /* -- Identity ------------------------------------------------------------- */
 
 export type User = {

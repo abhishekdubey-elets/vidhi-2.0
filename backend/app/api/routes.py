@@ -81,8 +81,10 @@ from app.models.schemas import (
     RepositoryCreate,
     RepositoryRead,
     RepositoryWebhookRead,
+    QueueMetricsRead,
     WebhookRedeliverRequest,
     WebhookSyncRequest,
+    WorkersSummaryRead,
     SandboxSessionRead,
     ScreenshotRead,
     SignupRequest,
@@ -111,7 +113,7 @@ from app.services.github_oauth import (
     parse_oauth_state,
     repository_full_name,
 )
-from app.services import webhook_manager
+from app.services import webhook_manager, worker_registry
 from app.services.execution_timeline import build_timeline, summarise_timeline
 from app.services.github_app import (
     GITHUB_APP_INSTALL_COOKIE,
@@ -149,6 +151,24 @@ SLUG_SEPARATOR_PATTERN = re.compile(r"[^a-z0-9]+")
 @router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.get("/system/workers", response_model=WorkersSummaryRead)
+async def system_workers(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> WorkersSummaryRead:
+    """Liveness and telemetry for every worker process, from their heartbeats."""
+    return WorkersSummaryRead(**await worker_registry.workers_summary(session))
+
+
+@router.get("/system/queue", response_model=QueueMetricsRead)
+async def system_queue(
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> QueueMetricsRead:
+    """Queue depth and outcomes for this organization's webhook deliveries."""
+    return QueueMetricsRead(**await worker_registry.queue_metrics(session, principal.organization_id))
 
 
 def normalize_email(email: str) -> str:

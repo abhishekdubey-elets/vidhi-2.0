@@ -234,6 +234,9 @@ class WebhookDelivery(Base, TimestampMixin):
     action: Mapped[str | None] = mapped_column(String(120))
     installation_id: Mapped[str | None] = mapped_column(String(80), index=True)
     status: Mapped[str] = mapped_column(String(40), nullable=False, default="received")
+    # How many times a worker has started processing this delivery. >1 means it
+    # was retried (picked up again after a crash or a released stale lock).
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -504,3 +507,31 @@ class WorkerJob(Base, TimestampMixin):
     locked_by: Mapped[str | None] = mapped_column(String(255))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class WorkerHeartbeat(Base, TimestampMixin):
+    """
+    Liveness and telemetry for one worker process. Upserted by the worker every
+    few seconds; the API derives "alive / stale / stopped" from how fresh
+    `last_heartbeat_at` is. Resource fields are nullable — they are only
+    populated when psutil is installed, never fabricated.
+    """
+
+    __tablename__ = "worker_heartbeats"
+    __table_args__ = (UniqueConstraint("worker_id", name="uq_worker_heartbeats_worker_id"),)
+
+    id = uuid_pk()
+    worker_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    hostname: Mapped[str | None] = mapped_column(String(255))
+    pid: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(40), default="running", nullable=False)
+    concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    jobs_processed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    current_task: Mapped[str | None] = mapped_column(Text)
+    cpu_percent: Mapped[float | None] = mapped_column(Numeric)
+    memory_mb: Mapped[float | None] = mapped_column(Numeric)
+    docker_available: Mapped[bool | None] = mapped_column(Boolean)
+    detail: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

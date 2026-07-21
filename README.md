@@ -173,6 +173,45 @@ python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 
 OAuth tokens are never returned to the browser and are encrypted before storage. Select **Analyze** for an attached repository, choose a real GitHub branch, and index it to persist source-tree routes, components, API endpoints, existing tests, recent commits, and open pull requests. The analyzer can create deduplicated Playwright draft cases from detected routes and API endpoints. [GitHub Apps documentation](https://docs.github.com/en/apps/creating-github-apps), [webhook validation documentation](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries), and [OAuth documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps).
 
+## One-command local pipeline (`qautoai dev`)
+
+Instead of hand-running the API, the worker and a tunnel, one command brings up
+the whole event pipeline and wires the GitHub webhook automatically:
+
+```bash
+./qautoai dev            # macOS/Linux/Git Bash
+./qautoai.ps1 dev        # Windows PowerShell
+python -m app.cli dev    # from the repo root with PYTHONPATH=backend
+```
+
+It starts the API, the QA worker and the Next.js dev server, opens a public
+tunnel (auto-detecting **cloudflared** or **ngrok**), points
+`QAUTOAI_GITHUB_WEBHOOK_URL` at that tunnel, **creates/updates the webhook on
+every connected repository**, prints the public callback URL, and opens the
+dashboard. Ctrl+C tears it all down. If no tunnel tool is installed it still runs
+everything locally and tells you the webhook is unreachable until you install one
+or pass `--tunnel-url https://…`.
+
+Useful flags: `--dry-run` (print the plan and the repos that would be registered,
+then exit), `--no-webhook` (skip touching GitHub), `--no-tunnel`, `--no-frontend`,
+`--no-worker`, `--tunnel-url URL`, `--port` / `--frontend-port`.
+
+## Workers & queue (supervisor + dashboard)
+
+Run one or more supervised workers with auto-restart and heartbeats:
+
+```bash
+./qautoai worker --concurrency 2     # or python -m app.cli worker --concurrency 2
+```
+
+The supervisor spawns N worker processes (`qa-worker-1`, `qa-worker-2`, …),
+restarts any that crash, and shuts them all down on Ctrl+C. Each worker writes a
+heartbeat every few seconds, so the **System → Workers** screen shows live status
+(alive / stale / stopped), current task, jobs processed, Docker health and — when
+`psutil` is installed — CPU and memory. The same screen shows the queue counted
+straight from `webhook_deliveries`: queued, running, completed, failed, retried
+and dead-letters. Read APIs: `GET /api/v1/system/workers`, `GET /api/v1/system/queue`.
+
 ## Continuous QA Worker
 
 Run the `worker` service alongside the API and Redis. Signed GitHub App and GitLab webhook deliveries are persisted before being queued. The worker clones the affected branch into an ephemeral directory, persists a source analysis and deduplicated draft cases, runs a repository's Playwright tests when its lockfile and suite are available, and posts an actual PR or merge-request summary. The worker installs repository dependencies and Chromium on demand, so production deployments should provide enough network egress, disk, memory, and an isolated execution environment for untrusted repository code.

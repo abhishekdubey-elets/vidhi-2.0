@@ -11,6 +11,7 @@ def configured_settings():
         github_app_id="12345",
         github_app_slug="qautoai-test",
         github_app_private_key="-----BEGIN PRIVATE KEY-----\\ninvalid\\n-----END PRIVATE KEY-----",
+        github_webhook_secret=None,
         github_app_webhook_secret="webhook-secret",
         github_app_install_redirect_url="https://api.example.com/api/v1/integrations/github-app/install",
         github_app_setup_url="https://api.example.com/api/v1/integrations/github-app/setup",

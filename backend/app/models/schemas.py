@@ -357,6 +357,43 @@ class WebhookSyncRequest(BaseModel):
     triggers: list[str] | None = None
 
 
+class WorkerRead(BaseModel):
+    worker_id: str
+    hostname: str | None = None
+    pid: int | None = None
+    status: str
+    liveness: str  # alive | stale | stopped
+    concurrency: int
+    jobs_processed: int
+    current_task: str | None = None
+    cpu_percent: float | None = None
+    memory_mb: float | None = None
+    docker_available: bool | None = None
+    detail: str | None = None
+    started_at: datetime | None = None
+    last_heartbeat_at: datetime | None = None
+    heartbeat_age_seconds: float | None = None
+
+
+class WorkersSummaryRead(BaseModel):
+    total: int
+    alive: int
+    stale: int
+    stopped: int
+    workers: list[WorkerRead]
+
+
+class QueueMetricsRead(BaseModel):
+    queued: int
+    running: int
+    completed: int
+    failed: int
+    retried: int
+    dead_letters: int
+    total: int
+    by_status: dict
+
+
 class GitHubBranchRead(BaseModel):
     name: str
     protected: bool

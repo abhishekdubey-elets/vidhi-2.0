@@ -90,9 +90,12 @@ def create_app_jwt() -> str:
 
 def verify_webhook_signature(payload: bytes, signature: str | None) -> bool:
     settings = get_settings()
-    if not settings.github_app_webhook_secret or not signature or not signature.startswith("sha256="):
+    # Repository (OAuth) webhooks sign with `github_webhook_secret`; the GitHub
+    # App uses its own secret. Accept whichever is configured.
+    secret = settings.github_webhook_secret or settings.github_app_webhook_secret
+    if not secret or not signature or not signature.startswith("sha256="):
         return False
-    expected = "sha256=" + hmac.new(settings.github_app_webhook_secret.encode("utf-8"), payload, sha256).hexdigest()
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
 
 

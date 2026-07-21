@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     # webhooks are created and managed automatically on connect; when unset, the
     # webhook status page reports that the callback URL is not configured.
     github_webhook_url: str | None = None
+    # Signing secret for repository (OAuth) webhooks. Standalone on purpose — it
+    # is NOT part of the all-or-nothing GitHub App group below, so `qautoai dev`
+    # and OAuth-only setups can sign webhooks without a full App. The receiver
+    # and the webhook manager prefer this over `github_app_webhook_secret`.
+    github_webhook_secret: str | None = None
     gitlab_base_url: str = "https://gitlab.com"
     gitlab_oauth_client_id: str | None = None
     gitlab_oauth_client_secret: str | None = None

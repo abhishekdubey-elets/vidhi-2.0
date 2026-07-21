@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import shutil
+import signal
+import socket
 import tempfile
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import UUID
@@ -44,6 +48,7 @@ from app.services.sandbox import SandboxLimits, SandboxSpec, SandboxUnavailable,
 from app.services.test_selection import select_tests
 from app.services.webhook_manager import delivery_matches_triggers
 from app.services.webhook_queue import dequeue_webhook_delivery
+from app.services import worker_registry
 
 # Source files read into the dependency graph. Bounded so a large monorepo
 # cannot exhaust memory inside a webhook handler; anything skipped by the cap is
@@ -463,6 +468,9 @@ async def process_delivery(delivery_id: UUID) -> None:
         if delivery is None or delivery.status in {"processing", "completed"}:
             return
         delivery.status = "processing"
+        # Each processing start is an attempt; >1 means this delivery was
+        # re-run (recovered after a crash or a released stale lock).
+        delivery.attempts = (delivery.attempts or 0) + 1
         await session.commit()
         if not delivery.repository_id or not delivery.project_id or not delivery.integration_id:
             delivery.status = "completed"
@@ -799,12 +807,154 @@ async def recover_pending_delivery() -> UUID | None:
         return result.scalar_one_or_none()
 
 
-async def main() -> None:
-    while True:
-        delivery_id = await dequeue_webhook_delivery() or await recover_pending_delivery()
+# Deliveries stuck in "processing" for longer than this are treated as belonging
+# to a crashed worker and released back to the queue. Well above the sandbox
+# timeout (15 min) so a legitimately long run is never reclaimed.
+STALE_PROCESSING_SECONDS = 1800
+
+
+async def release_stale_deliveries() -> int:
+    """Reset long-stuck 'processing' deliveries to 'queued' so they are retried."""
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=STALE_PROCESSING_SECONDS)
+    async with SessionLocal() as session:
+        stale = (
+            await session.execute(
+                select(WebhookDelivery)
+                .where(WebhookDelivery.status == "processing", WebhookDelivery.updated_at < cutoff)
+                .with_for_update(skip_locked=True)
+            )
+        ).scalars().all()
+        for delivery in stale:
+            delivery.status = "queued"
+            delivery.error_message = "Released after being stuck in processing (worker presumed crashed)"
+        await session.commit()
+        return len(stale)
+
+
+# -- Worker liveness -------------------------------------------------------
+
+
+def worker_id() -> str:
+    """Stable identity for this worker process; the supervisor sets the env."""
+    return os.environ.get("QAUTOAI_WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
+
+
+def _sample_resources() -> tuple[float | None, float | None]:
+    """(cpu_percent, memory_mb) via psutil if installed, else (None, None)."""
+    try:
+        import psutil  # optional dependency; absent -> honest nulls
+
+        process = psutil.Process()
+        return process.cpu_percent(interval=None), process.memory_info().rss / (1024 * 1024)
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+_docker_state = {"available": None, "checked": 0.0}
+
+
+def _docker_available() -> bool | None:
+    """Whether `docker` responds, rechecked at most every 30s."""
+    now = time.monotonic()
+    if _docker_state["available"] is not None and now - _docker_state["checked"] < 30:
+        return _docker_state["available"]
+    available: bool | None
+    if not shutil.which("docker"):
+        available = False
+    else:
+        try:
+            # Docker Desktop's daemon can be slow to answer when cold, so allow
+            # generous headroom; this only runs at most every 30s.
+            result = __import__("subprocess").run(
+                ["docker", "version", "--format", "{{.Server.Version}}"],
+                capture_output=True, timeout=12,
+            )
+            available = result.returncode == 0
+        except Exception:  # noqa: BLE001
+            available = None
+    _docker_state.update(available=available, checked=now)
+    return available
+
+
+class _WorkerState:
+    def __init__(self) -> None:
+        self.current_task: str | None = None
+        self.jobs_processed = 0
+        self.started_at = datetime.now(timezone.utc)
+
+
+async def _heartbeat_loop(wid: str, state: _WorkerState, stop: asyncio.Event) -> None:
+    hostname = socket.gethostname()
+    pid = os.getpid()
+    while not stop.is_set():
+        cpu, memory = _sample_resources()
+        try:
+            async with SessionLocal() as session:
+                await worker_registry.upsert_heartbeat(
+                    session,
+                    worker_id=wid,
+                    hostname=hostname,
+                    pid=pid,
+                    status="running",
+                    concurrency=1,
+                    jobs_processed=state.jobs_processed,
+                    current_task=state.current_task,
+                    cpu_percent=cpu,
+                    memory_mb=memory,
+                    docker_available=_docker_available(),
+                    started_at=state.started_at,
+                )
+        except Exception:  # noqa: BLE001 — a heartbeat failure must not kill the worker
+            pass
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=worker_registry.HEARTBEAT_INTERVAL_SECONDS)
+
+
+async def _next_delivery() -> UUID | None:
+    """Redis first, then DB recovery — resilient to Redis being unavailable."""
+    try:
+        delivery_id = await dequeue_webhook_delivery()
         if delivery_id:
-            await process_delivery(delivery_id)
+            return delivery_id
+    except Exception:  # noqa: BLE001 — Redis down: fall back to DB polling
+        await asyncio.sleep(1)
+    await release_stale_deliveries()
+    return await recover_pending_delivery()
+
+
+async def main() -> None:
+    wid = worker_id()
+    state = _WorkerState()
+    stop = asyncio.Event()
+
+    with contextlib.suppress(NotImplementedError):
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+            loop.add_signal_handler(sig, stop.set)
+
+    heartbeat = asyncio.create_task(_heartbeat_loop(wid, state, stop))
+    try:
+        while not stop.is_set():
+            delivery_id = await _next_delivery()
+            if delivery_id:
+                state.current_task = f"delivery {delivery_id}"
+                try:
+                    await process_delivery(delivery_id)
+                finally:
+                    state.jobs_processed += 1
+                    state.current_task = None
+    except (KeyboardInterrupt, asyncio.CancelledError):  # Windows Ctrl+C path
+        pass
+    finally:
+        stop.set()
+        heartbeat.cancel()
+        with contextlib.suppress(Exception):
+            await heartbeat
+        with contextlib.suppress(Exception):
+            async with SessionLocal() as session:
+                await worker_registry.mark_stopped(session, wid)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(main())

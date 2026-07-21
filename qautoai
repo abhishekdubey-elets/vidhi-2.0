@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# QAutoAI dev CLI shim. Runs `python -m app.cli <args>` from the repo root with
+# the backend package importable. Prefers a local virtualenv if present.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$root"
+export PYTHONPATH="$root/backend${PYTHONPATH:+:$PYTHONPATH}"
+
+python_bin="python"
+for candidate in "$root/.venv/Scripts/python.exe" "$root/.venv/bin/python" "$root/.venv-test/Scripts/python.exe" "$root/.venv-test/bin/python"; do
+  if [ -x "$candidate" ]; then python_bin="$candidate"; break; fi
+done
+
+exec "$python_bin" -m app.cli "$@"

@@ -87,9 +87,12 @@ def callback_url(provider: str) -> str | None:
 
 
 def _github_secret() -> str | None:
-    # The receiver validates every delivery against this one secret, so managed
-    # hooks must use exactly it. Empty means signatures cannot be verified.
-    return get_settings().github_app_webhook_secret
+    # The receiver validates every delivery against this secret, so managed hooks
+    # must use exactly it. Prefer the standalone webhook secret (set by
+    # `qautoai dev` and OAuth-only setups) over the GitHub App's. Empty means
+    # signatures cannot be verified.
+    settings = get_settings()
+    return settings.github_webhook_secret or settings.github_app_webhook_secret
 
 
 def _store(repository: Repository, *, hook_id: int | None, url: str | None, events: list[str],

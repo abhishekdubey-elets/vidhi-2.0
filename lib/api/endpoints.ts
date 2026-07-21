@@ -32,6 +32,7 @@ import type {
   PullRequest,
   ReleaseReport,
   ReleaseReportCreate,
+  QueueMetrics,
   Repository,
   RepositoryAnalysisRequest,
   RepositoryAnalysisResult,
@@ -43,6 +44,7 @@ import type {
   TestCaseCreate,
   User,
   UUID,
+  WorkersSummary,
   WorkflowPipeline,
   WorkflowPipelineCreate
 } from "./types";
@@ -205,6 +207,11 @@ export const listPullRequests = (projectId: UUID, repositoryId?: UUID) =>
     `/projects/${projectId}/github/pull-requests${repositoryId ? `?repository_id=${repositoryId}` : ""}`
   );
 
+/* -- System: workers & queue --------------------------------------------- */
+
+export const getSystemWorkers = () => request<WorkersSummary>("/system/workers");
+export const getSystemQueue = () => request<QueueMetrics>("/system/queue");
+
 /* -- Integrations --------------------------------------------------------- */
 
 export const listIntegrations = () => request<Integration[]>("/integrations");
@@ -267,7 +274,9 @@ export const keys = {
   integrations: () => "integrations",
   githubAppStatus: () => "integrations/github-app/status",
   githubRepositories: () => "integrations/github/repositories",
-  gitlabRepositories: () => "integrations/gitlab/repositories"
+  gitlabRepositories: () => "integrations/gitlab/repositories",
+  systemWorkers: () => "system/workers",
+  systemQueue: () => "system/queue"
 } as const;
 
 /* -- Execution pipeline ---------------------------------------------------- */

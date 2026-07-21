@@ -36,7 +36,12 @@ def configured(monkeypatch):
     monkeypatch.setattr(
         webhook_manager,
         "get_settings",
-        lambda: SimpleNamespace(github_webhook_url=CALLBACK, gitlab_webhook_url=None, github_app_webhook_secret="s3cret"),
+        lambda: SimpleNamespace(
+            github_webhook_url=CALLBACK,
+            gitlab_webhook_url=None,
+            github_webhook_secret="s3cret",
+            github_app_webhook_secret=None,
+        ),
     )
 
 

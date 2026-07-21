@@ -1,6 +1,7 @@
 import {
   Boxes,
   Code2,
+  Cpu,
   Eye,
   FileBarChart,
   GitPullRequest,
@@ -139,6 +140,18 @@ export const navSections: NavSection[] = [
         icon: Plug,
         description: "Connect GitHub, GitLab and other providers",
         keywords: ["github", "gitlab", "connect", "oauth", "webhook", "app"]
+      }
+    ]
+  },
+  {
+    label: "System",
+    items: [
+      {
+        label: "Workers",
+        href: "/workers",
+        icon: Cpu,
+        description: "Worker health, queue depth and job throughput",
+        keywords: ["worker", "queue", "jobs", "heartbeat", "supervisor", "infrastructure", "health", "dead letter"]
       }
     ]
   },
