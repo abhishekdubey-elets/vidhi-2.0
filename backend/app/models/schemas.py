@@ -327,6 +327,29 @@ class RepositoryRead(ORMModel):
     updated_at: datetime
 
 
+class RepositoryWebhookRead(BaseModel):
+    """Live status of a repository's managed webhook."""
+
+    provider: str
+    configured: bool
+    callback_url: str | None = None
+    hook_id: int | None = None
+    active: bool = False
+    events: list[str] = Field(default_factory=list)
+    secret_configured: bool = False
+    # healthy | unreachable | invalid_secret | no_deliveries | not_configured | error
+    status: str
+    message: str = ""
+    last_delivery_at: datetime | None = None
+    last_success_at: datetime | None = None
+    last_failure_at: datetime | None = None
+    failure_reason: str | None = None
+
+
+class WebhookRedeliverRequest(BaseModel):
+    delivery_id: int | None = None
+
+
 class GitHubBranchRead(BaseModel):
     name: str
     protected: bool

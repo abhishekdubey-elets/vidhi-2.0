@@ -305,6 +305,31 @@ export type RepositoryCreate = {
   full_name: string;
 };
 
+/** Live status of a repository's automatically managed webhook. */
+export type WebhookStatusKind =
+  | "healthy"
+  | "unreachable"
+  | "invalid_secret"
+  | "no_deliveries"
+  | "not_configured"
+  | "error";
+
+export type RepositoryWebhook = {
+  provider: string;
+  configured: boolean;
+  callback_url: string | null;
+  hook_id: number | null;
+  active: boolean;
+  events: string[];
+  secret_configured: boolean;
+  status: WebhookStatusKind;
+  message: string;
+  last_delivery_at: ISODateTime | null;
+  last_success_at: ISODateTime | null;
+  last_failure_at: ISODateTime | null;
+  failure_reason: string | null;
+};
+
 export type GitBranch = {
   name: string;
   protected: boolean;

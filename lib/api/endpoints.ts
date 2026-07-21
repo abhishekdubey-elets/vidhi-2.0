@@ -37,6 +37,7 @@ import type {
   RepositoryAnalysisResult,
   RepositoryAnalysisSummary,
   RepositoryCreate,
+  RepositoryWebhook,
   Screenshot,
   TestCase,
   TestCaseCreate,
@@ -171,6 +172,30 @@ export const runRepositoryAnalysis = (
     body
   });
 
+/* -- Repository webhooks -------------------------------------------------- */
+
+export const getRepositoryWebhook = (projectId: UUID, repositoryId: UUID) =>
+  request<RepositoryWebhook>(`/projects/${projectId}/repositories/${repositoryId}/webhook`);
+
+/** Re-provision the webhook — create if missing, fix a drifted URL/events. */
+export const syncRepositoryWebhook = (projectId: UUID, repositoryId: UUID) =>
+  request<RepositoryWebhook>(`/projects/${projectId}/repositories/${repositoryId}/webhook/sync`, {
+    method: "POST"
+  });
+
+/** Ask the provider to send a test ping to the webhook. */
+export const testRepositoryWebhook = (projectId: UUID, repositoryId: UUID) =>
+  request<{ accepted: boolean }>(`/projects/${projectId}/repositories/${repositoryId}/webhook/test`, {
+    method: "POST"
+  });
+
+/** Redeliver a past delivery (the most recent one when `deliveryId` is omitted). */
+export const redeliverRepositoryWebhook = (projectId: UUID, repositoryId: UUID, deliveryId?: number) =>
+  request<{ accepted: boolean; delivery_id: number }>(
+    `/projects/${projectId}/repositories/${repositoryId}/webhook/redeliver`,
+    { method: "POST", body: { delivery_id: deliveryId ?? null } }
+  );
+
 /** `repositoryId` narrows the result to a single attached repository. */
 export const listPullRequests = (projectId: UUID, repositoryId?: UUID) =>
   request<PullRequest[]>(
@@ -232,6 +257,8 @@ export const keys = {
     `projects/${projectId}/repositories/${repositoryId}/analysis`,
   branches: (projectId: UUID, repositoryId: UUID) =>
     `projects/${projectId}/repositories/${repositoryId}/branches`,
+  repositoryWebhook: (projectId: UUID, repositoryId: UUID) =>
+    `projects/${projectId}/repositories/${repositoryId}/webhook`,
   pullRequests: (projectId: UUID, repositoryId?: UUID) =>
     `projects/${projectId}/pull-requests${repositoryId ? `/${repositoryId}` : ""}`,
   integrations: () => "integrations",

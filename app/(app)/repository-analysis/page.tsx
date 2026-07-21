@@ -36,6 +36,7 @@ import type {
   RepositoryAnalysisSummary
 } from "@/lib/api/types";
 import { DistributionBarChart } from "@/components/charts/lazy";
+import { WebhookPanel } from "@/components/repository/webhook-panel";
 import { MetricCard } from "@/components/dashboard/stat-card";
 import { DataState, isBlocked } from "@/components/data-state";
 import { PageHeading } from "@/components/page-heading";
@@ -337,6 +338,10 @@ export default function RepositoryAnalysisPage() {
               ) : null}
             </CardContent>
           </Card>
+
+          {repository ? (
+            <WebhookPanel projectId={projectId!} repositoryId={repository.id} provider={repository.provider} />
+          ) : null}
 
           {analysis.isLoading ? (
             <SkeletonMetricGrid count={4} />

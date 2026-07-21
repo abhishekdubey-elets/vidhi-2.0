@@ -80,6 +80,8 @@ from app.models.schemas import (
     RepositoryAnalysisSummary,
     RepositoryCreate,
     RepositoryRead,
+    RepositoryWebhookRead,
+    WebhookRedeliverRequest,
     SandboxSessionRead,
     ScreenshotRead,
     SignupRequest,
@@ -108,6 +110,7 @@ from app.services.github_oauth import (
     parse_oauth_state,
     repository_full_name,
 )
+from app.services import webhook_manager
 from app.services.execution_timeline import build_timeline, summarise_timeline
 from app.services.github_app import (
     GITHUB_APP_INSTALL_COOKIE,
@@ -514,7 +517,8 @@ async def attach_github_repository(
     await ensure_project(session, project_id, principal.organization_id)
     integration = await github_integration(session, principal.organization_id)
     try:
-        remote_repository = await get_repository(await github_access_token(integration), payload.full_name)
+        access_token = await github_access_token(integration)
+        remote_repository = await get_repository(access_token, payload.full_name)
     except (GitHubOAuthError, GitHubAppError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
@@ -546,6 +550,15 @@ async def attach_github_repository(
     session.add_all([repository, source])
     await session.commit()
     await session.refresh(repository)
+
+    # Provision the webhook automatically. Best-effort: a failure here (missing
+    # scope, no callback URL configured) is recorded on the repository and shown
+    # on the webhook status page — it must never fail the connect itself.
+    try:
+        await webhook_manager.ensure_webhook(session, repository, access_token)
+    except Exception:  # noqa: BLE001 — provisioning is strictly best-effort
+        await session.rollback()
+
     return RepositoryRead.model_validate(repository)
 
 
@@ -616,8 +629,117 @@ async def detach_project_repository(
     repository = result.scalar_one_or_none()
     if repository is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+
+    # Remove the managed webhook first. Best-effort: an orphaned hook is a far
+    # smaller problem than a repository that cannot be disconnected.
+    if repository.provider == "github":
+        try:
+            integration = await github_integration(session, principal.organization_id)
+            await webhook_manager.delete_webhook(repository, await github_access_token(integration))
+        except Exception:  # noqa: BLE001
+            pass
+
     await session.delete(repository)
     await session.commit()
+
+
+async def _repository_github_token(session: AsyncSession, organization_id: UUID) -> str:
+    integration = await github_integration(session, organization_id)
+    return await github_access_token(integration)
+
+
+@router.get(
+    "/projects/{project_id}/repositories/{repository_id}/webhook",
+    response_model=RepositoryWebhookRead,
+)
+async def get_repository_webhook(
+    project_id: UUID,
+    repository_id: UUID,
+    principal: Principal = Depends(get_current_principal),
+    session: AsyncSession = Depends(get_session),
+) -> RepositoryWebhookRead:
+    """Live health of the repository's managed webhook, read from the provider."""
+    await ensure_project(session, project_id, principal.organization_id)
+    repository = await ensure_repository(session, project_id, repository_id)
+    try:
+        token = await _repository_github_token(session, principal.organization_id)
+    except (GitHubOAuthError, GitHubAppError) as exc:
+        return RepositoryWebhookRead(
+            provider=repository.provider,
+            configured=False,
+            callback_url=webhook_manager.callback_url(repository.provider),
+            status="error",
+            message=str(exc),
+        )
+    status_result = await webhook_manager.webhook_status(repository, token)
+    return RepositoryWebhookRead(**status_result.to_dict())
+
+
+@router.post(
+    "/projects/{project_id}/repositories/{repository_id}/webhook/sync",
+    response_model=RepositoryWebhookRead,
+)
+async def sync_repository_webhook(
+    project_id: UUID,
+    repository_id: UUID,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> RepositoryWebhookRead:
+    """Re-provision the webhook — create it if missing, or fix a drifted URL/events."""
+    await ensure_project(session, project_id, principal.organization_id)
+    repository = await ensure_repository(session, project_id, repository_id)
+    try:
+        token = await _repository_github_token(session, principal.organization_id)
+    except (GitHubOAuthError, GitHubAppError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    await webhook_manager.ensure_webhook(session, repository, token)
+    status_result = await webhook_manager.webhook_status(repository, token)
+    return RepositoryWebhookRead(**status_result.to_dict())
+
+
+@router.post(
+    "/projects/{project_id}/repositories/{repository_id}/webhook/test",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def test_repository_webhook(
+    project_id: UUID,
+    repository_id: UUID,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Send a provider test ping to the managed webhook."""
+    await ensure_project(session, project_id, principal.organization_id)
+    repository = await ensure_repository(session, project_id, repository_id)
+    try:
+        token = await _repository_github_token(session, principal.organization_id)
+        await webhook_manager.test_webhook(repository, token)
+    except (GitHubOAuthError, GitHubAppError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return {"accepted": True}
+
+
+@router.post(
+    "/projects/{project_id}/repositories/{repository_id}/webhook/redeliver",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def redeliver_repository_webhook(
+    project_id: UUID,
+    repository_id: UUID,
+    payload: WebhookRedeliverRequest | None = None,
+    principal: Principal = Depends(require_roles("admin", "manager", "qa_engineer", "developer")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Redeliver a past webhook delivery (the most recent one by default)."""
+    await ensure_project(session, project_id, principal.organization_id)
+    repository = await ensure_repository(session, project_id, repository_id)
+    try:
+        token = await _repository_github_token(session, principal.organization_id)
+        delivery_id = await webhook_manager.redeliver_last(
+            repository, token, payload.delivery_id if payload else None
+        )
+    except (GitHubOAuthError, GitHubAppError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return {"accepted": True, "delivery_id": delivery_id}
 
 
 @router.get("/projects/{project_id}/repositories/{repository_id}/github/branches", response_model=list[GitHubBranchRead])

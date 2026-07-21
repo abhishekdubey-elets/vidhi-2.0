@@ -279,3 +279,111 @@ async def create_pull_request_comment(access_token: str, full_name: str, pull_re
         raise GitHubOAuthError("GitHub pull request comment could not be posted") from exc
     if response.is_error:
         raise GitHubOAuthError("GitHub denied the pull request comment request")
+
+
+# --- Repository webhooks --------------------------------------------------
+#
+# Managing a repository's push/PR webhook requires the token to carry the
+# `admin:repo_hook` (or `repo`) scope. A 403 here usually means that scope is
+# missing, which the manager surfaces rather than swallowing.
+
+
+async def _github_mutate(
+    access_token: str, method: str, path: str, body: dict[str, Any] | None = None
+) -> Any:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.request(
+                method, f"{GITHUB_API_URL}{path}", headers=github_headers(access_token), json=body
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub could not be reached. Check the backend network connection and retry.") from exc
+    if response.status_code == 404:
+        raise GitHubOAuthError("GitHub resource was not found or is not accessible")
+    if response.status_code == 403:
+        raise GitHubOAuthError("GitHub denied this request — the token likely lacks the 'admin:repo_hook' scope")
+    if response.is_error:
+        raise GitHubOAuthError(f"GitHub request failed ({response.status_code})")
+    if response.status_code == 204 or not response.content:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _hook_config(url: str, secret: str | None) -> dict[str, Any]:
+    config = {"url": url, "content_type": "json", "insecure_ssl": "0"}
+    # GitHub never echoes the secret back, so it is only ever written, and the
+    # manager re-writes it on every sync to guarantee it matches our receiver.
+    if secret:
+        config["secret"] = secret
+    return config
+
+
+async def list_repository_hooks(access_token: str, full_name: str) -> list[dict[str, Any]]:
+    payload = await github_get(access_token, f"/repos/{quote(full_name, safe='/')}/hooks", {"per_page": 100})
+    if not isinstance(payload, list):
+        raise GitHubOAuthError("GitHub webhooks response was invalid")
+    return [hook for hook in payload if isinstance(hook, dict)]
+
+
+async def create_repository_hook(
+    access_token: str, full_name: str, url: str, secret: str | None, events: list[str]
+) -> dict[str, Any]:
+    payload = await _github_mutate(
+        access_token,
+        "POST",
+        f"/repos/{quote(full_name, safe='/')}/hooks",
+        {"name": "web", "active": True, "events": events, "config": _hook_config(url, secret)},
+    )
+    if not isinstance(payload, dict):
+        raise GitHubOAuthError("GitHub returned an invalid webhook on creation")
+    return payload
+
+
+async def update_repository_hook(
+    access_token: str,
+    full_name: str,
+    hook_id: int,
+    url: str,
+    secret: str | None,
+    events: list[str],
+    active: bool = True,
+) -> dict[str, Any]:
+    payload = await _github_mutate(
+        access_token,
+        "PATCH",
+        f"/repos/{quote(full_name, safe='/')}/hooks/{hook_id}",
+        {"active": active, "events": events, "config": _hook_config(url, secret)},
+    )
+    if not isinstance(payload, dict):
+        raise GitHubOAuthError("GitHub returned an invalid webhook on update")
+    return payload
+
+
+async def delete_repository_hook(access_token: str, full_name: str, hook_id: int) -> None:
+    await _github_mutate(access_token, "DELETE", f"/repos/{quote(full_name, safe='/')}/hooks/{hook_id}")
+
+
+async def ping_repository_hook(access_token: str, full_name: str, hook_id: int) -> None:
+    await _github_mutate(access_token, "POST", f"/repos/{quote(full_name, safe='/')}/hooks/{hook_id}/pings")
+
+
+async def list_hook_deliveries(
+    access_token: str, full_name: str, hook_id: int, per_page: int = 30
+) -> list[dict[str, Any]]:
+    payload = await github_get(
+        access_token, f"/repos/{quote(full_name, safe='/')}/hooks/{hook_id}/deliveries", {"per_page": per_page}
+    )
+    if not isinstance(payload, list):
+        raise GitHubOAuthError("GitHub webhook deliveries response was invalid")
+    return [delivery for delivery in payload if isinstance(delivery, dict)]
+
+
+async def redeliver_hook_delivery(access_token: str, full_name: str, hook_id: int, delivery_id: int) -> None:
+    await _github_mutate(
+        access_token,
+        "POST",
+        f"/repos/{quote(full_name, safe='/')}/hooks/{hook_id}/deliveries/{delivery_id}/attempts",
+    )

@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     github_app_webhook_secret: str | None = None
     github_app_install_redirect_url: str | None = None
     github_app_setup_url: str | None = None
+    # Full public URL GitHub posts webhook events to (e.g.
+    # https://api.example.com/api/v1/webhooks/github). When set, repository
+    # webhooks are created and managed automatically on connect; when unset, the
+    # webhook status page reports that the callback URL is not configured.
+    github_webhook_url: str | None = None
     gitlab_base_url: str = "https://gitlab.com"
     gitlab_oauth_client_id: str | None = None
     gitlab_oauth_client_secret: str | None = None

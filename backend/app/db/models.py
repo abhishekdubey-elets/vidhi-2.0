@@ -81,6 +81,10 @@ class Repository(Base, TimestampMixin):
     provider: Mapped[str] = mapped_column(String(80), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     default_branch: Mapped[str] = mapped_column(String(255), default="main", nullable=False)
+    # Managed webhook state: {hook_id, url, events, active, secret_set,
+    # synced_at, last_error}. Empty until a webhook is provisioned. The provider
+    # remains the source of truth; this is a cache for fast delete/status.
+    webhook: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
 
 class ProjectInputSource(Base, TimestampMixin):
