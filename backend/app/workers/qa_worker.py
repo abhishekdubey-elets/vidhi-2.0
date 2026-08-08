@@ -31,12 +31,27 @@ from app.db.session import SessionLocal
 from app.services.pipeline import PipelineContext, PipelineStep, run_pipeline
 from app.workers.pipeline_recorder import DatabaseStepRecorder, SandboxSessionRecorder
 from app.services.github_app import GitHubAppError, installation_access_token
-from app.services.github_oauth import GitHubOAuthError, create_pull_request_comment, decrypt_credentials, repository_full_name
-from app.services.gitlab_oauth import GitLabOAuthError, create_merge_request_note
+from app.services.github_oauth import (
+    GitHubOAuthError,
+    create_check_run,
+    create_pull_request_comment,
+    create_pull_request_review,
+    decrypt_credentials,
+    repository_full_name,
+)
+from app.services.gitlab_oauth import GitLabOAuthError, create_commit_status, create_merge_request_note
 from app.core.config import get_settings
 from app.services.dependency_graph import build_dependency_graph
 from app.services.impact_analysis import analyze_impact
-from app.services.pr_review import compose_pr_review
+from app.services.pr_review import (
+    CHECK_RUN_NAME,
+    check_run_conclusion,
+    check_run_title,
+    commit_status_state,
+    compose_check_run_output,
+    compose_pr_review,
+    review_event,
+)
 from app.services.quality_score import score_quality
 from app.services.repository_analyzer import (
     analyze_repository,
@@ -267,6 +282,20 @@ def review_reference(delivery: WebhookDelivery) -> tuple[int, int] | None:
     iid = attributes.get("iid")
     project_id = project.get("id")
     return (int(project_id), int(iid)) if isinstance(project_id, int) and isinstance(iid, int) else None
+
+
+def gitlab_project_id(delivery: WebhookDelivery) -> int | None:
+    """
+    The GitLab project a delivery belongs to.
+
+    Read from the payload's `project` rather than from `review_reference`, which
+    only resolves for merge-request events — a commit status is just as valid on
+    a push, and that is the case `review_reference` returns None for.
+    """
+    payload = delivery.payload if isinstance(delivery.payload, dict) else {}
+    project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+    project_id = project.get("id")
+    return int(project_id) if isinstance(project_id, int) else None
 
 
 def playwright_counts(report: dict) -> tuple[int, int, int, int]:
@@ -697,29 +726,126 @@ async def process_delivery(delivery_id: UUID) -> None:
                 "quality": quality.to_dict(),
             }
 
-        async def step_publish(ctx: PipelineContext) -> dict:
+        def review_body(ctx: PipelineContext) -> str:
             # A structured, multi-section review composed entirely from this run's
             # real results — impact, selection, execution, quality and the drafts
             # created. Nothing is asserted that the pipeline did not produce.
-            output = ctx.require("output")
-            execution_result = ctx.require("execution_result")
-            comment = compose_pr_review(
+            #
+            # Recomposed per step rather than threaded through the context, so the
+            # check run and the review stay independent: either can run, resume or
+            # fail without the other having gone first.
+            return compose_pr_review(
                 branch=branch,
-                analysis=output,
+                analysis=ctx.require("output"),
                 impact=ctx.get("impact") or {},
                 selection=ctx.get("selection") or {},
-                execution_result=execution_result,
+                execution_result=ctx.require("execution_result"),
                 quality=ctx.get("quality") or {},
                 created_test_cases=int(ctx.get("created") or 0),
             )
+
+        async def step_publish(ctx: PipelineContext) -> dict:
+            body = review_body(ctx)
             reference = review_reference(delivery)
-            if reference:
-                if delivery.provider == "github":
-                    await create_pull_request_comment(ctx.get("token"), repository_full_name(repository.url), reference[1], comment)
-                else:
-                    await create_merge_request_note(ctx.get("token"), reference[0], reference[1], comment)
-            ctx.set("comment_posted", bool(reference))
-            return {"comment_posted": bool(reference), "review": comment}
+            event = review_event(
+                execution_result=ctx.require("execution_result"), quality=ctx.get("quality") or {}
+            )
+            if not reference:
+                ctx.set("comment_posted", False)
+                return {"comment_posted": False, "review": body, "event": event}
+
+            if delivery.provider != "github":
+                await create_merge_request_note(ctx.get("token"), reference[0], reference[1], body)
+                ctx.set("comment_posted", True)
+                return {"comment_posted": True, "review": body, "event": "note"}
+
+            full_name = repository_full_name(repository.url)
+            try:
+                await create_pull_request_review(ctx.get("token"), full_name, reference[1], body, event)
+                ctx.set("comment_posted", True)
+                return {"comment_posted": True, "review": body, "event": event}
+            except GitHubOAuthError as exc:
+                # A formal review can be refused for reasons that say nothing about
+                # the run — most commonly REQUEST_CHANGES on a pull request the
+                # token's own user opened, which GitHub rejects outright. Falling
+                # back to a plain comment keeps the results on the PR rather than
+                # losing them to a publishing technicality.
+                await create_pull_request_comment(ctx.get("token"), full_name, reference[1], body)
+                ctx.set("comment_posted", True)
+                return {
+                    "comment_posted": True,
+                    "review": body,
+                    "event": "comment",
+                    "review_fallback": str(exc),
+                }
+
+        async def step_publish_check(ctx: PipelineContext) -> dict:
+            """
+            Publish the verdict onto the commit, so it shows on the change's status
+            bar and can participate in a merge gate.
+
+            GitHub gets a check run, GitLab a commit status. Both carry the same
+            verdict from `check_run_conclusion`; only the vocabulary differs.
+            """
+            head_sha = ctx.get("commit_sha")
+            if not head_sha:
+                # Without a commit there is nothing to attach the status to.
+                # Reported rather than guessed at — falling back to the branch head
+                # would risk marking a commit this run never analysed.
+                return {"created": False, "reason": "delivery carried no head commit sha"}
+
+            execution_result = ctx.require("execution_result")
+            quality = ctx.get("quality") or {}
+
+            if delivery.provider == "gitlab":
+                project_id = gitlab_project_id(delivery)
+                if project_id is None:
+                    return {"created": False, "reason": "delivery carried no GitLab project id"}
+                state = commit_status_state(execution_result=execution_result, quality=quality)
+                result = await create_commit_status(
+                    ctx.require("token"),
+                    project_id,
+                    str(head_sha),
+                    state=state,
+                    name=CHECK_RUN_NAME,
+                    description=check_run_title(execution_result=execution_result, quality=quality),
+                    ref=branch,
+                )
+                ctx.set("check_run_id", result.get("id"))
+                return {
+                    "created": True,
+                    "kind": "commit_status",
+                    "state": state,
+                    "check_run_id": result.get("id"),
+                }
+
+            # The checks API is not available to OAuth tokens, so an OAuth
+            # integration is skipped rather than sent to a guaranteed 403.
+            if integration.provider != "github_app":
+                return {"created": False, "reason": "check runs require a GitHub App installation"}
+
+            conclusion = check_run_conclusion(execution_result=execution_result, quality=quality)
+            result = await create_check_run(
+                ctx.require("token"),
+                repository_full_name(repository.url),
+                head_sha=str(head_sha),
+                name=CHECK_RUN_NAME,
+                conclusion=conclusion,
+                output=compose_check_run_output(
+                    branch=branch,
+                    execution_result=execution_result,
+                    quality=quality,
+                    review_body=review_body(ctx),
+                ),
+            )
+            ctx.set("check_run_id", result.get("id"))
+            return {
+                "created": True,
+                "kind": "check_run",
+                "conclusion": conclusion,
+                "check_run_id": result.get("id"),
+                "url": result.get("html_url"),
+            }
 
         async def step_cleanup(ctx: PipelineContext) -> dict:
             shutil.rmtree(checkout, ignore_errors=True)
@@ -744,6 +870,10 @@ async def process_delivery(delivery_id: UUID) -> None:
             PipelineStep("execute_tests", step_execute, ephemeral=True),
             PipelineStep("persist", step_persist, restores=("analysis_id", "created", "quality")),
             PipelineStep("publish_review", step_publish, restores=("comment_posted",)),
+            # Optional: a repository whose installation lacks `checks: write`
+            # records a failed step here, but the run — and the review already
+            # posted — still count as a success.
+            PipelineStep("publish_check", step_publish_check, optional=True, restores=("check_run_id",)),
             # Always runs, so an early failure cannot leak the checkout.
             PipelineStep("cleanup", step_cleanup, cleanup=True),
         ]

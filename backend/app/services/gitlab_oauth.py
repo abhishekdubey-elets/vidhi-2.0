@@ -159,6 +159,42 @@ async def create_merge_request_note(access_token: str, project_id: int, merge_re
     )
 
 
+#: States GitLab accepts on a commit status. There is no `neutral`; see
+#: `GITLAB_STATE_BY_CONCLUSION` in app.services.pr_review for how a
+#: nothing-was-verified verdict is mapped onto these.
+COMMIT_STATUS_STATES = {"pending", "running", "success", "failed", "canceled"}
+
+
+async def create_commit_status(
+    access_token: str,
+    project_id: int,
+    sha: str,
+    *,
+    state: str,
+    name: str,
+    description: str,
+    ref: str | None = None,
+    target_url: str | None = None,
+) -> dict[str, Any]:
+    """
+    Attach an external status to a commit — GitLab's counterpart to a check run.
+
+    The status shows on the merge request and, where the project requires
+    pipelines to succeed, participates in the merge gate. `ref` is passed so the
+    status lands on the branch's pipeline rather than being attached ambiguously
+    when a commit belongs to more than one ref.
+    """
+    if state not in COMMIT_STATUS_STATES:
+        raise GitLabOAuthError(f"GitLab commit status state must be one of {sorted(COMMIT_STATUS_STATES)}")
+    body: dict[str, Any] = {"state": state, "name": name, "description": description[:255]}
+    if ref:
+        body["ref"] = ref
+    if target_url:
+        body["target_url"] = target_url
+    payload = await gitlab_request("POST", f"/projects/{project_id}/statuses/{quote(sha, safe='')}", access_token, body=body)
+    return payload if isinstance(payload, dict) else {}
+
+
 def repository_full_name(repository_url: str) -> str:
     parsed = urlparse(repository_url)
     expected_host = urlparse(gitlab_base_url()).hostname

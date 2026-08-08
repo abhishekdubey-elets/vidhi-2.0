@@ -281,6 +281,85 @@ async def create_pull_request_comment(access_token: str, full_name: str, pull_re
         raise GitHubOAuthError("GitHub denied the pull request comment request")
 
 
+async def create_pull_request_review(
+    access_token: str, full_name: str, pull_request_number: int, body: str, event: str
+) -> None:
+    """
+    Submit a formal review on a pull request.
+
+    Distinct from `create_pull_request_comment`: a review carries a state
+    (`COMMENT` / `REQUEST_CHANGES`) that shows in the PR's review sidebar and, for
+    `REQUEST_CHANGES`, blocks merge where the repository requires resolution. A
+    plain issue comment carries no state at all.
+    """
+    if event not in {"COMMENT", "REQUEST_CHANGES"}:
+        # APPROVE is deliberately not accepted here; see `review_event`.
+        raise GitHubOAuthError("Pull request review event must be COMMENT or REQUEST_CHANGES")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.post(
+                f"{GITHUB_API_URL}/repos/{quote(full_name, safe='/')}/pulls/{pull_request_number}/reviews",
+                headers=github_headers(access_token),
+                json={"body": body, "event": event},
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub pull request review could not be submitted") from exc
+    if response.is_error:
+        raise GitHubOAuthError("GitHub denied the pull request review request")
+
+
+async def create_check_run(
+    access_token: str,
+    full_name: str,
+    *,
+    head_sha: str,
+    name: str,
+    conclusion: str,
+    output: dict[str, str],
+    details_url: str | None = None,
+) -> dict[str, Any]:
+    """
+    Publish a completed check run against a commit.
+
+    Requires a GitHub *App* installation token with `checks: write` — the checks
+    API is not available to OAuth tokens, so the caller must gate on the
+    integration provider rather than relying on the error surfacing here.
+
+    Always posted as `completed`: the pipeline only reaches this point once the
+    run has produced a verdict, so there is no in-progress state worth showing.
+    """
+    payload: dict[str, Any] = {
+        "name": name,
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": conclusion,
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "output": output,
+    }
+    if details_url:
+        payload["details_url"] = details_url
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.post(
+                f"{GITHUB_API_URL}/repos/{quote(full_name, safe='/')}/check-runs",
+                headers=github_headers(access_token),
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubOAuthError("GitHub check run could not be created") from exc
+    if response.status_code in {403, 404}:
+        # The usual cause is an installation without `checks: write`, which reads
+        # as "not found" rather than a permission error on this endpoint.
+        raise GitHubOAuthError("GitHub denied the check run request; the installation may lack 'checks: write'")
+    if response.is_error:
+        raise GitHubOAuthError("GitHub check run request failed")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise GitHubOAuthError("GitHub returned an invalid check run response") from exc
+    return result if isinstance(result, dict) else {}
+
+
 # --- Repository webhooks --------------------------------------------------
 #
 # Managing a repository's push/PR webhook requires the token to carry the
