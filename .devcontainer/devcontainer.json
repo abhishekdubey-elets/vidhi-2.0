@@ -1,0 +1,55 @@
+{
+  "name": "QAutoAI (vidhi-2.0)",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspaces/vidhi-2.0",
+  "runServices": ["app", "postgres", "redis"],
+  "shutdownAction": "stopCompose",
+
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+
+  "containerEnv": {
+    "PYTHONPATH": "/workspaces/vidhi-2.0/backend"
+  },
+
+  // PATH/VIRTUAL_ENV live in remoteEnv, NOT containerEnv. With a compose-based
+  // devcontainer, containerEnv values are written into a generated compose
+  // override, where Compose interpolates "${containerEnv:PATH}" itself, finds
+  // no such variable, and substitutes an empty string — leaving PATH as
+  // "/home/vscode/.venv/bin:" so even `sleep` is not found and the container
+  // exits 127. remoteEnv is resolved by the devcontainer CLI instead.
+  "remoteEnv": {
+    "VIRTUAL_ENV": "/home/vscode/.venv",
+    "PATH": "/home/vscode/.venv/bin:${containerEnv:PATH}"
+  },
+
+  "forwardPorts": [3000, 8000],
+  "portsAttributes": {
+    "3000": { "label": "Next.js frontend", "onAutoForward": "notify" },
+    "8000": { "label": "FastAPI backend", "onAutoForward": "notify" }
+  },
+
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "remoteUser": "vscode",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "dbaeumer.vscode-eslint",
+        "bradlc.vscode-tailwindcss"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/home/vscode/.venv/bin/python",
+        "python.testing.pytestEnabled": true,
+        "python.testing.pytestArgs": ["backend/tests"]
+      }
+    }
+  }
+}
